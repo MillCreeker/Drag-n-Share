@@ -1,0 +1,6 @@
+FROM alpine:3.20.3
+WORKDIR /app
+COPY bin/transmittor /app/transmittor
+RUN chmod +x /app/transmittor
+EXPOSE 7879
+ENTRYPOINT ["/app/transmittor"]

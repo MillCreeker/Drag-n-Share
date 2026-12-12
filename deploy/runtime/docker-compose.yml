@@ -1,0 +1,69 @@
+# Runtime stack, identical for DEV and PROD. Only the env vars differ (set by the deploy workflow).
+# HTTPS + routing is done by the shared "edge" project (caddy-docker-proxy) via the labels below.
+
+services:
+    database:
+        image: redis:7.4.1-alpine
+        command: ["redis-server", "--requirepass", "${DATABASE_PASSWORD}", "--save", "", "--appendonly", "no"]
+        restart: unless-stopped
+        networks:
+            - internal
+
+    api:
+        build:
+            context: .
+            dockerfile: Dockerfile.api
+        restart: unless-stopped
+        environment:
+            DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+            JWT_KEY: ${JWT_KEY}
+            RUST_LOG: info
+        depends_on:
+            - database
+        networks:
+            - internal
+            - caddy
+        labels:
+            caddy: ${API_HOST}
+            caddy.reverse_proxy: "{{upstreams 7878}}"
+
+    transmittor:
+        build:
+            context: .
+            dockerfile: Dockerfile.transmittor
+        restart: unless-stopped
+        environment:
+            DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+            JWT_KEY: ${JWT_KEY}
+            RUST_LOG: info
+        depends_on:
+            - database
+        networks:
+            - internal
+            - caddy
+        labels:
+            caddy: ${TRNS_HOST}
+            caddy.reverse_proxy: "{{upstreams 7879}}"
+
+    web-app:
+        build:
+            context: .
+            dockerfile: Dockerfile.web
+        restart: unless-stopped
+        environment:
+            NUXT_PUBLIC_API_URI: https://${API_HOST}
+            NUXT_PUBLIC_WS_URI: wss://${TRNS_HOST}
+            NUXT_PUBLIC_TRNS_URI: https://${TRNS_HOST}
+        depends_on:
+            - api
+            - transmittor
+        networks:
+            - caddy
+        labels:
+            caddy: ${WEB_HOST}
+            caddy.reverse_proxy: "{{upstreams 3000}}"
+
+networks:
+    internal:
+    caddy:
+        external: true

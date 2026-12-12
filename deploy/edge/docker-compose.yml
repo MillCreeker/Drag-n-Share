@@ -1,0 +1,29 @@
+# Shared HTTPS reverse proxy for all projects on the VPS (deploy once via Docker Manager → Compose manually, name "edge").
+# Containers on the "caddy" network with caddy.* labels get a Let's Encrypt certificate and are routed automatically.
+
+services:
+    caddy:
+        image: lucaslorentz/caddy-docker-proxy:2.9-alpine
+        restart: unless-stopped
+        ports:
+            - 80:80
+            - 443:443
+            - 443:443/udp
+        environment:
+            CADDY_INGRESS_NETWORKS: caddy
+        volumes:
+            - /var/run/docker.sock:/var/run/docker.sock
+            - caddy_data:/data
+        networks:
+            - caddy
+        labels:
+            # www → apex redirect for PROD
+            caddy: www.drag-n-share.com
+            caddy.redir: "https://drag-n-share.com{uri} permanent"
+
+networks:
+    caddy:
+        name: caddy
+
+volumes:
+    caddy_data:

@@ -1,0 +1,6 @@
+FROM alpine:3.20.3
+WORKDIR /app
+COPY bin/api /app/api
+RUN chmod +x /app/api
+EXPOSE 7878
+ENTRYPOINT ["/app/api"]
