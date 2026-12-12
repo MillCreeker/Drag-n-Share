@@ -2,9 +2,10 @@ pub mod redis_handler;
 
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
 };
 use axum_client_ip::ClientIp;
+use tower_http::cors::CorsLayer;
 use rand::seq::IndexedRandom;
 use redis::aio::ConnectionManager;
 
@@ -53,6 +54,39 @@ pub async fn get_redis_connection_manager(
     };
 
     Ok(redis_connection_manager)
+}
+
+/// Web origins allowed to call the API/transmittor, from the comma-separated `CORS_ORIGIN` env var
+/// (e.g. `https://drag-n-share.com`).
+pub fn allowed_origins() -> Vec<HeaderValue> {
+    let raw = std::env::var("CORS_ORIGIN")
+        .expect("CORS_ORIGIN must be set to the web origin(s), comma-separated");
+    parse_origins(&raw).unwrap_or_else(|e| panic!("Invalid CORS_ORIGIN: {e}"))
+}
+
+fn parse_origins(raw: &str) -> Result<Vec<HeaderValue>, String> {
+    let origins = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| {
+            if origin == "*" || origin.ends_with('/') || !origin.contains("://") {
+                return Err(format!("'{origin}' is not an origin like https://example.com"));
+            }
+            origin.parse().map_err(|_| format!("'{origin}' is not a valid header value"))
+        })
+        .collect::<Result<Vec<HeaderValue>, String>>()?;
+    if origins.is_empty() {
+        return Err("no origin given".to_string());
+    }
+    Ok(origins)
+}
+
+pub fn cors_layer(origins: Vec<HeaderValue>) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
 }
 
 const CALL_RATE_LIMIT_SEC: i64 = 1;
@@ -518,5 +552,24 @@ pub async fn prolong_session(rcm: State<ConnectionManager>, session_id: &String)
                 error!("Failed to prolong file: {}", &key);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_origins;
+
+    #[test]
+    fn parses_comma_separated_origins() {
+        let origins = parse_origins(" https://a.example , http://localhost ,").unwrap();
+        assert_eq!(origins, ["https://a.example", "http://localhost"]);
+    }
+
+    #[test]
+    fn rejects_wildcards_paths_and_empty_values() {
+        assert!(parse_origins("*").is_err());
+        assert!(parse_origins("https://a.example/").is_err());
+        assert!(parse_origins("a.example").is_err());
+        assert!(parse_origins(" , ").is_err());
     }
 }

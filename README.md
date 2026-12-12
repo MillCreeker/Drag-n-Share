@@ -14,8 +14,8 @@ end-to-end encrypted chunks between two browsers while both pages are open.
 | API: sessions, file metadata, JWT | Rust (edition 2024), axum 0.8 | [api/src/api.rs](./api/src/api.rs) | 7878 |
 | Transmittor: WebSocket relay | Rust, axum | [api/src/transmittor.rs](./api/src/transmittor.rs) | 7879 |
 | Shared Rust code: Redis, JWT, rate limits | Rust | [api/src/lib/](./api/src/lib/) | – |
-| State (ephemeral, keys expire) | Redis | – | 6379 |
-| Reverse proxy (host-based routing) | nginx locally, Caddy in production | [nginx/](./nginx/), [deploy/edge/](./deploy/edge/) | 80 / 443 |
+| State (ephemeral, keys expire) | Valkey (Redis-compatible) | – | 6379 |
+| Reverse proxy (host-based routing) | Caddy (locally plain HTTP, in production caddy-docker-proxy with HTTPS) | [caddy/](./caddy/), [deploy/edge/](./deploy/edge/) | 80 / 443 |
 
 | Environment | Web | API | Transmittor |
 | --- | --- | --- | --- |
@@ -24,7 +24,8 @@ end-to-end encrypted chunks between two browsers while both pages are open.
 | DEV (on hold) | `https://dev.drag-n-share.com` | `https://api-dev.drag-n-share.com` | `wss://trns-dev.drag-n-share.com` |
 
 Configuration comes from environment variables: `DATABASE_PASSWORD`, `JWT_KEY`, `DATABASE_HOST` (default `database`),
-`RUST_LOG` for the Rust services; `NUXT_PUBLIC_API_URI`, `NUXT_PUBLIC_WS_URI`, `NUXT_PUBLIC_TRNS_URI` for the web app
+`CORS_ORIGIN` (required; the web origin(s) allowed to call the API and open transmittor WebSockets, comma-separated, e.g.
+`https://drag-n-share.com`), `RUST_LOG` for the Rust services; `NUXT_PUBLIC_API_URI`, `NUXT_PUBLIC_WS_URI`, `NUXT_PUBLIC_TRNS_URI` for the web app
 (read at start, so one build serves every environment).
 
 ## Local development
@@ -68,6 +69,11 @@ Run from Git Bash (Windows) or a Linux/macOS shell:
    pre-built files into small images.
 5. A shared caddy-docker-proxy ([deploy/edge/](./deploy/edge/)) owns ports 80/443, gets certificates automatically and routes
    each hostname to the container with the matching `caddy` label. App stacks publish no ports.
+6. Every container has a healthcheck (`GET /` for api/transmittor/web, `PING` for Valkey) and rotated logs (3 × 10 MB).
+   Changes to the edge project only apply after redeploying it manually in Docker Manager.
+
+**CI:** [.github/workflows/ci.yml](./.github/workflows/ci.yml) runs `cargo clippy`, `cargo test` and `bun run build` on
+every push. Clippy warnings don't fail the build yet.
 
 ## Sessions and access
 

@@ -8,7 +8,6 @@ use axum::{
 use tokio::net::TcpListener;
 
 use axum_client_ip::{ClientIp, ClientIpSource};
-use tower_http::cors::{Any, CorsLayer};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -31,10 +30,7 @@ async fn main() {
         .expect("Error connecting to Redis");
     info!("Connected to Redis");
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = utils::cors_layer(utils::allowed_origins());
 
     let listener = TcpListener::bind("0.0.0.0:7878").await.unwrap();
     info!("Listening on: {}", listener.local_addr().unwrap());

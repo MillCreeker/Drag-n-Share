@@ -3,10 +3,10 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, State,
     },
-    http::StatusCode,
-    response::IntoResponse,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
-    Router,
+    Extension, Router,
 };
 
 use tokio::net::TcpListener;
@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 
 use axum_client_ip::ClientIpSource;
 
-use tower_http::cors::{Any, CorsLayer};
 
 use redis::aio::ConnectionManager;
 
@@ -47,18 +46,18 @@ async fn main() {
         .expect("Error connecting to Redis");
     info!("Connected to Redis");
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let origins = utils::allowed_origins();
+    let cors = utils::cors_layer(origins.clone());
 
     let listener = TcpListener::bind("0.0.0.0:7879").await.unwrap();
     info!("Listening on: {}", listener.local_addr().unwrap());
 
     let app = Router::new()
+        .route("/", get(|| async { StatusCode::OK }))
         .route("/session/{session_id}", get(ws_handler))
         .with_state(redis_connection_manager)
         .layer(cors)
+        .layer(Extension(AllowedOrigins(Arc::new(origins))))
         .layer(ClientIpSource::ConnectInfo.into_extension());
 
     axum::serve(
@@ -76,12 +75,25 @@ struct Request {
     data: String,
 }
 
+#[derive(Clone)]
+struct AllowedOrigins(Arc<Vec<HeaderValue>>);
+
 async fn ws_handler(
     rcm: State<ConnectionManager>,
     // client_ip: ClientIp,
+    Extension(allowed): Extension<AllowedOrigins>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+) -> Response {
+    // CORS doesn't apply to WebSockets, so browsers from other sites must be rejected here.
+    if !headers
+        .get(header::ORIGIN)
+        .is_some_and(|origin| allowed.0.contains(origin))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
     info!("Websocket connection opened");
     ws.on_upgrade(|ws| ws_handler_inner(rcm, session_id, ws))
 }

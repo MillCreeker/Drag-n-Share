@@ -1,0 +1,17 @@
+# Local dev reverse proxy (plain HTTP; PROD gets HTTPS from the shared edge Caddy). WebSockets are proxied automatically.
+{
+	auto_https off
+	admin off
+}
+
+http://localhost {
+	reverse_proxy web-app:3000
+}
+
+http://api.localhost {
+	reverse_proxy api:7878
+}
+
+http://trns.localhost {
+	reverse_proxy transmittor:7879
+}

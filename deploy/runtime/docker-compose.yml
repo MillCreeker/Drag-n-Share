@@ -1,11 +1,26 @@
 # Runtime stack, identical for DEV and PROD. Only the env vars differ (set by the deploy workflow).
 # HTTPS + routing is done by the shared "edge" project (caddy-docker-proxy) via the labels below.
 
+x-logging: &logging
+    driver: json-file
+    options:
+        max-size: 10m
+        max-file: "3"
+
 services:
     database:
-        image: redis:7.4.1-alpine
-        command: ["redis-server", "--requirepass", "${DATABASE_PASSWORD}", "--save", "", "--appendonly", "no"]
+        image: valkey/valkey:9.2.2-alpine
+        command: ["valkey-server", "--requirepass", "${DATABASE_PASSWORD}", "--save", "", "--appendonly", "no"]
         restart: unless-stopped
+        logging: *logging
+        environment:
+            REDISCLI_AUTH: ${DATABASE_PASSWORD}
+        healthcheck:
+            test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+            interval: 30s
+            timeout: 5s
+            start_period: 10s
+            retries: 3
         networks:
             - internal
 
@@ -14,12 +29,21 @@ services:
             context: .
             dockerfile: Dockerfile.api
         restart: unless-stopped
+        logging: *logging
         environment:
             DATABASE_PASSWORD: ${DATABASE_PASSWORD}
             JWT_KEY: ${JWT_KEY}
+            CORS_ORIGIN: https://${WEB_HOST}
             RUST_LOG: info
+        healthcheck:
+            test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7878/"]
+            interval: 30s
+            timeout: 5s
+            start_period: 10s
+            retries: 3
         depends_on:
-            - database
+            database:
+                condition: service_healthy
         networks:
             - internal
             - caddy
@@ -32,12 +56,21 @@ services:
             context: .
             dockerfile: Dockerfile.transmittor
         restart: unless-stopped
+        logging: *logging
         environment:
             DATABASE_PASSWORD: ${DATABASE_PASSWORD}
             JWT_KEY: ${JWT_KEY}
+            CORS_ORIGIN: https://${WEB_HOST}
             RUST_LOG: info
+        healthcheck:
+            test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7879/"]
+            interval: 30s
+            timeout: 5s
+            start_period: 10s
+            retries: 3
         depends_on:
-            - database
+            database:
+                condition: service_healthy
         networks:
             - internal
             - caddy
@@ -50,10 +83,17 @@ services:
             context: .
             dockerfile: Dockerfile.web
         restart: unless-stopped
+        logging: *logging
         environment:
             NUXT_PUBLIC_API_URI: https://${API_HOST}
             NUXT_PUBLIC_WS_URI: wss://${TRNS_HOST}
             NUXT_PUBLIC_TRNS_URI: https://${TRNS_HOST}
+        healthcheck:
+            test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:3000/'); process.exit(r.ok ? 0 : 1)"]
+            interval: 30s
+            timeout: 5s
+            start_period: 15s
+            retries: 3
         depends_on:
             - api
             - transmittor
