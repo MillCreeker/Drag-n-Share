@@ -4,7 +4,6 @@
 #
 # Usage: ./deploy.sh dev|prod [--dry-run]
 set -euo pipefail
-export MSYS_NO_PATHCONV=1
 
 TARGET="${1:-}"
 DRY_RUN=false
@@ -46,13 +45,15 @@ if [[ "$TARGET" == "prod" ]]; then
 fi
 
 COMMIT="$(git rev-parse --short HEAD)"
+GIT_NAME="$(git config user.name)"
+GIT_EMAIL="$(git config user.email)"
 DIRTY=""
 [[ -n "$(git status --porcelain)" ]] && DIRTY="-dirty"
 
 echo "==> Building ($COMMIT$DIRTY)"
 cleanup
 mkdir -p "$WORK"
-docker build -f deploy/Dockerfile.build --output .deploy/build .
+MSYS_NO_PATHCONV=1 docker build -f deploy/Dockerfile.build --output .deploy/build .
 
 echo "==> Assembling deploy repo"
 OUT="$WORK/repo"
@@ -76,7 +77,7 @@ cd "$OUT"
 git init -q -b main
 git config core.autocrlf false
 git add -A
-git -c user.name="$(git -C "$ROOT" config user.name)" -c user.email="$(git -C "$ROOT" config user.email)" \
+git -c user.name="$GIT_NAME" -c user.email="$GIT_EMAIL" \
     commit -q -m "Deploy $COMMIT$DIRTY to $TARGET"
 
 if $DRY_RUN; then
