@@ -23,8 +23,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use axum_client_ip::ClientIpSource;
-
 
 use redis::aio::ConnectionManager;
 
@@ -58,7 +56,7 @@ async fn main() {
         .with_state(redis_connection_manager)
         .layer(cors)
         .layer(Extension(AllowedOrigins(Arc::new(origins))))
-        .layer(ClientIpSource::ConnectInfo.into_extension());
+        .layer(utils::client_ip_source().into_extension());
 
     axum::serve(
         listener,

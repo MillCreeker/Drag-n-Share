@@ -7,6 +7,13 @@ on:
 jobs:
     rust:
         runs-on: ubuntu-latest
+        services:
+            valkey:
+                image: valkey/valkey:9.2.2-alpine
+                ports:
+                    - 6379:6379
+        env:
+            DATABASE_HOST: localhost
         defaults:
             run:
                 working-directory: api
@@ -21,7 +28,8 @@ jobs:
                   workspaces: api
             # Warnings don't fail the build yet: most of this code is replaced in step 5.
             - run: cargo clippy --all-targets --locked
-            - run: cargo test --locked
+            # --include-ignored also runs the API integration tests against the Valkey service.
+            - run: cargo test --locked -- --include-ignored
 
     web:
         runs-on: ubuntu-latest

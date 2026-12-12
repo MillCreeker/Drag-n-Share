@@ -24,7 +24,7 @@ end-to-end encrypted chunks between two browsers while both pages are open.
 | DEV (on hold) | `https://dev.drag-n-share.com` | `https://api-dev.drag-n-share.com` | `wss://trns-dev.drag-n-share.com` |
 
 Configuration comes from environment variables: `DATABASE_PASSWORD`, `JWT_KEY`, `DATABASE_HOST` (default `database`),
-`CORS_ORIGIN` (required; the web origin(s) allowed to call the API and open transmittor WebSockets, comma-separated, e.g.
+`CLIENT_IP_SOURCE` (`RightmostXForwardedFor` behind Caddy, default `ConnectInfo`), `CORS_ORIGIN` (required; the web origin(s) allowed to call the API and open transmittor WebSockets, comma-separated, e.g.
 `https://drag-n-share.com`), `RUST_LOG` for the Rust services; `NUXT_PUBLIC_API_URI`, `NUXT_PUBLIC_WS_URI`, `NUXT_PUBLIC_TRNS_URI` for the web app
 (read at start, so one build serves every environment).
 
@@ -73,24 +73,36 @@ Run from Git Bash (Windows) or a Linux/macOS shell:
    Changes to the edge project only apply after redeploying it manually in Docker Manager.
 
 **CI:** [.github/workflows/ci.yml](./.github/workflows/ci.yml) runs `cargo clippy`, `cargo test` and `bun run build` on
-every push. Clippy warnings don't fail the build yet.
+every push. Clippy warnings don't fail the build yet. The API integration tests (`#[ignore]`, in
+[api.rs](./api/src/api.rs)) need a Valkey: CI starts one; locally run them against the dev stack with
+`cargo test -- --include-ignored` and `DATABASE_HOST`/`DATABASE_PASSWORD` set.
 
 ## Sessions and access
 
 **Host**
 1. Dropping or selecting files on the home page calls `POST /session`: the API creates a session with a random name, a
-   6-digit access code and a JWT (1 h) identifying the host. One session per IP.
+   per-session code secret and a JWT (1 h) identifying the host. Limit: 10 new sessions per client IP per hour (429 with
+   `Retry-After`). The client IP comes from the proxy's `X-Forwarded-For` (`CLIENT_IP_SOURCE`).
 2. Each file's metadata (name, size) is registered with `POST /files/:sessionId`. The file content never leaves the browser
    until someone requests it.
-3. The host page shows name and code via `GET /session`. Currently this **generates a new code on every call** (page load,
-   refresh, every upload/delete, rename), because only the code's SHA-256 hash is stored.
-4. All Redis keys of a session expire 5 minutes after the last prolonging action (rename or file request).
+3. The host page reads name and code via `GET /session` (read-only). The 6-digit code is derived from the code secret and
+   the current minute, so it **rotates every minute** without a background job; the previous minute's code is still
+   accepted (grace period). `POST /session/:id/code` replaces the secret immediately ("new code" button).
+4. Rename (`PUT /session/:id`): 1–32 letters, digits, spaces or `-`; names are unique and match case-insensitively.
+5. While a host or guest page is open it calls `POST /session/:id/keepalive` every minute: this extends the session and
+   returns a fresh JWT, so access lasts as long as the session. All keys of a session expire 5 minutes after the last
+   keep-alive or other prolonging action; `DELETE /session/:id` removes them all immediately.
 
 **Guest**
 1. Enters the session name → `GET /idForName/:name` → session id.
-2. Enters the code → `GET /access/:sessionId` with `Authorization: sha256(code)` → guest JWT. Wrong attempts are rate
-   limited per IP.
+2. Enters the code → `GET /access/:sessionId` with `Authorization: <6 digits>` → guest JWT. Limits: 5 wrong codes per IP
+   and session per minute (then 429 with `Retry-After`); 20 wrong codes per session within 10 minutes (from any IPs)
+   replace the code secret, and the host page shows that this happened.
 3. Lists files and starts downloads. Guests can add files too; every participant can act as sender or receiver.
+
+**Browser storage:** JWTs are stored per session (cookie `jwt-<sessionId>`); `host-session` lets the home page send a
+returning host back to their session. Uploaded files are kept in IndexedDB under `<sessionId>/<filename>` and removed
+when the session ends. Nothing is wiped globally, so several tabs/sessions in one browser work side by side.
 
 ## File transfer
 

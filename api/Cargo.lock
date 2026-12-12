@@ -73,6 +73,7 @@ dependencies = [
  "futures",
  "futures-util",
  "http",
+ "http-body-util",
  "jsonwebtoken",
  "log",
  "once_cell",
@@ -83,6 +84,7 @@ dependencies = [
  "sha256",
  "tokio",
  "tokio-stream",
+ "tower",
  "tower-http",
  "uuid",
 ]

@@ -410,3 +410,106 @@ pub async fn llen(
         }
     }
 }
+
+fn db_error(context: &str, e: redis::RedisError) -> (StatusCode, String) {
+    error!("{}: {:?}", context, e);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({
+            "success": false,
+            "message": DB_ERROR_MSG
+        })
+        .to_string(),
+    )
+}
+
+/// `SET key val NX EX ttl`. Returns false if the key already exists.
+pub async fn set_nx(
+    mut rcm: State<ConnectionManager>,
+    key: &str,
+    val: &str,
+    expiration_time: Option<i64>,
+) -> Result<bool, (StatusCode, String)> {
+    let reply: Option<String> = redis::cmd("SET")
+        .arg(key)
+        .arg(val)
+        .arg("NX")
+        .arg("EX")
+        .arg(expiration_time.unwrap_or(EXPIRATION_TIME))
+        .query_async(&mut *rcm)
+        .await
+        .map_err(|e| db_error("set_nx", e))?;
+    Ok(reply.is_some())
+}
+
+/// Fixed-window counter: increments `key` and starts its expiry only on the first hit,
+/// so further hits don't extend the window. Returns the new count.
+pub async fn incr_window(
+    mut rcm: State<ConnectionManager>,
+    key: &str,
+    window_seconds: i64,
+) -> Result<i64, (StatusCode, String)> {
+    let (count, _): (i64, bool) = redis::pipe()
+        .atomic()
+        .incr(key, 1)
+        .cmd("EXPIRE")
+        .arg(key)
+        .arg(window_seconds)
+        .arg("NX")
+        .query_async(&mut *rcm)
+        .await
+        .map_err(|e| db_error("incr_window", e))?;
+    Ok(count)
+}
+
+/// Remaining time to live in seconds (negative if the key has no expiry or doesn't exist).
+pub async fn ttl(mut rcm: State<ConnectionManager>, key: &str) -> Result<i64, (StatusCode, String)> {
+    rcm.ttl(key).await.map_err(|e| db_error("ttl", e))
+}
+
+/// All keys matching a glob pattern (uses SCAN, so it doesn't block the database).
+pub async fn scan_keys(
+    mut rcm: State<ConnectionManager>,
+    pattern: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let mut keys = Vec::new();
+    let mut cursor: u64 = 0;
+    loop {
+        let (next, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(1000)
+            .query_async(&mut *rcm)
+            .await
+            .map_err(|e| db_error("scan_keys", e))?;
+        keys.extend(batch);
+        if next == 0 {
+            return Ok(keys);
+        }
+        cursor = next;
+    }
+}
+
+pub async fn del_many(
+    mut rcm: State<ConnectionManager>,
+    keys: &[String],
+) -> Result<(), (StatusCode, String)> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    rcm.del::<_, i64>(keys)
+        .await
+        .map(|_| ())
+        .map_err(|e| db_error("del_many", e))
+}
+pub async fn hincr(
+    mut rcm: State<ConnectionManager>,
+    key: &str,
+    field: &str,
+) -> Result<i64, (StatusCode, String)> {
+    rcm.hincr(key, field, 1)
+        .await
+        .map_err(|e| db_error("hincr", e))
+}

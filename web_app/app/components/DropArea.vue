@@ -75,7 +75,7 @@ onMounted(async () => {
             return;
         }
 
-        const sessionId = route.path.split('/')[1];
+        const sessionId = route.params.sessionId;
         await uploadFiles(files, sessionId);
 
         cbRefresh();

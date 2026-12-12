@@ -9,13 +9,20 @@ Session data.
 ```JSON
 {
     "name": String,
-    "code": String (SHA256)
+    "code.secret": String (the current access code is derived from it and the current minute),
+    "host.id": String (user id of the host),
+    "code.forced.rotations": Number (optional; how often too many wrong codes replaced the secret)
 }
 ```
 
-## session:\<session.name\>
+## session:\<lowercase session.name\>
 
-Link of session name to session id.
+Link of session name to session id. Lowercase, so names match case-insensitively.
+Names are at most 32 characters, so they never collide with a `session:<session.id>` key.
+
+## SET users:\<session.id\>
+
+User ids (from JWTs) of the host and all guests who joined. Used to delete their file requests with the session.
 
 ### Data Structure
 
@@ -43,32 +50,29 @@ File metadata.
 }
 ```
 
-## created.sessions:\<ip\>
+## rate.sessions:\<ip\>
 
-Keeps track of created sessions.
-Users should only be able to create one session per IP.
+Number of sessions created from an IP in the current hour (fixed window, max 10).
 
 ### Data Structure
 
-`<session.id>`
+`<Nr of sessions>`
 
 ## access.attempts:\<session.id\>:\<ip\>
 
-Count calls of an IP to join a session.
-Too many calls will result in a rate limit.
+Wrong access codes from an IP for a session in the current minute (max 5, then 429).
 
 ### Data Structure
 
 `<Nr of attempts>`
 
-## SET calls
+## access.fails:\<session.id\>
 
-Will expire after 1 second.
-To limit the call rate.
+Wrong access codes for a session from all IPs in the current 10 minutes. At 20 the code secret is replaced.
 
 ### Data Structure
 
-`<ip>`
+`<Nr of attempts>`
 
 ---
 

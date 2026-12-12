@@ -344,22 +344,15 @@ export async function getLargeString(id) {
     });
 }
 
-async function clearIndexedDB() {
-    const databases = await indexedDB.databases();
-    databases.forEach((db) => {
-        indexedDB.deleteDatabase(db.name);
-    });
+export async function deleteEntry(id) {
+    const db = await openDatabase();
+    const transaction = db.transaction(['files'], 'readwrite');
+    transaction.objectStore('files').delete(id);
 }
-
-function clearCookies() {
-    document.cookie.split(";").forEach((cookie) => {
-        const eqPos = cookie.indexOf("=");
-        const name = eqPos > -1 ? cookie.substr(0, eqPos) : cookie;
-        document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`;
-    });
-}
-
-export async function clearStorage() {
-    await clearIndexedDB();
-    clearCookies();
+/** Deletes all stored entries whose id starts with `prefix` (e.g. all files of a session). */
+export async function deleteEntriesWithPrefix(prefix) {
+    const db = await openDatabase();
+    const store = db.transaction(['files'], 'readwrite').objectStore('files');
+    const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+    store.delete(range);
 }

@@ -17,6 +17,7 @@
                     v-model="sessionName" :class="showSessionNameInput ? 'scale-1' : 'scale-0'"
                     @blur="toggleSessionNameInput"></input>
             </form>
+            <p v-if="joinError" class="mt-2 text-red-600">{{ joinError }}</p>
 
             <div class="h-[40vh] md:h-[30vh] lg:h-[30vh]" />
         </DropArea>
@@ -24,37 +25,32 @@
 </template>
 
 <script setup>
-import { clearStorage } from '~/utils/utils';
 import { getIdForSessionName } from '~/utils/api';
+import { useSessionJwt, useHostSession, forgetSession } from '~/utils/session';
 import UploadButton from '../components/UploadButton.vue';
 import { onMounted } from 'vue';
 const config = useRuntimeConfig();
-const jwtCookie = useCookie('jwt');
-
 
 let sessionName = ref('');
 let showSessionNameInput = ref(false);
+let joinError = ref('');
 
+// A returning host goes back to their session, as long as it still exists (S-3: resume via JWT).
 const redirectIfHost = async () => {
-    if (jwtCookie.value) {
-        try {
-            const data = await $fetch(`${config.public.apiUri}/session`,
-                {
-                    headers: {
-                        Authorization: `Bearer ${jwtCookie.value}`
-                    },
-                    server: false
-                }
-            );
+    const hostSession = useHostSession();
+    const sessionId = hostSession.value;
+    if (!sessionId || !useSessionJwt(sessionId).value) return;
 
-            const results = JSON.parse(data);
-
-            if (results.success) {
-                const response = results.response;
-                navigateTo(`/${response.sessionId}`);
-            }
-        } catch (_) {
+    try {
+        const data = await $fetch(`${config.public.apiUri}/session`, {
+            headers: { Authorization: `Bearer ${useSessionJwt(sessionId).value}` },
+            server: false
+        });
+        if (JSON.parse(data).success) {
+            navigateTo(`/${sessionId}`);
         }
+    } catch (_) {
+        forgetSession(sessionId);
     }
 };
 
@@ -66,19 +62,18 @@ const toggleSessionNameInput = () => {
 
 const joinSession = async () => {
     sessionName.value = sessionName.value.trim();
+    joinError.value = '';
+    if (!sessionName.value) return;
 
     try {
         const sessionId = await getIdForSessionName(sessionName.value);
         navigateTo(`/join/${sessionId}`);
-    } catch (err) {
-        // TODO show it doesn't exist
-        console.error(err);
+    } catch (_) {
+        joinError.value = `There is no session called "${sessionName.value}".`;
     }
 };
 
 onMounted(async () => {
     await redirectIfHost();
-
-    clearStorage();
 });
 </script>

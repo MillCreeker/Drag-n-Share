@@ -11,27 +11,34 @@
         </h1>
         <form @submit.prevent="joinSession">
             <input id="codeInput" type="text" name="code" placeholder="000 000" pattern="[0-9\s]{7}" inputmode="numeric"
-                maxlength="7"
+                maxlength="7" :disabled="waitSeconds > 0"
                 class="rounded-lg border-2 border-gray-300 px-0 py-2 text-2xl transition focus:outline-none focus:border-orange-500 text-center"
                 v-model="formattedCode" @input="formatCode" autofocus>
         </form>
+        <p v-if="waitSeconds > 0" class="mt-2 text-red-600">Too many wrong codes. Try again in {{ waitSeconds }} s.</p>
+        <p v-else-if="errorMessage" class="mt-2 text-red-600">{{ errorMessage }}</p>
     </div>
 </template>
 
 <script setup>
 
-import { onMounted } from 'vue';
+import { onMounted, onUnmounted } from 'vue';
+import { useSessionJwt, apiError } from '~/utils/session';
 const config = useRuntimeConfig();
 
 let sessionName = ref('');
 let formattedCode = ref('');
 let code = ref('');
+let errorMessage = ref('');
+let waitSeconds = ref(0);
+let waitTimer;
 
 const route = useRoute();
 const sessionId = route.path.split('/')[2];
 
 const formatCode = () => {
     code.value = formattedCode.value.replace(/\D/g, '');
+    errorMessage.value = '';
 
     if (code.value.length > 3) {
         formattedCode.value = code.value.replace(/(\d{3})(\d{1,3})/, '$1 $2');
@@ -40,40 +47,50 @@ const formatCode = () => {
     }
 };
 
+const startWait = (seconds) => {
+    waitSeconds.value = seconds;
+    clearInterval(waitTimer);
+    waitTimer = setInterval(() => {
+        waitSeconds.value--;
+        if (waitSeconds.value <= 0) clearInterval(waitTimer);
+    }, 1000);
+};
+
 const joinSession = async () => {
-    const hash = await encodeSha256(code.value);
+    if (code.value.length !== 6) {
+        errorMessage.value = 'The code has 6 digits.';
+        return;
+    }
 
     try {
         const data = await $fetch(`${config.public.apiUri}/access/${sessionId}`, {
             method: 'GET',
             headers: {
-                Authorization: hash
-            }
+                Authorization: code.value
+            },
+            server: false
         });
 
         const results = JSON.parse(data);
         if (results.success) {
-            const response = results.response;
-            const jwtCookie = useCookie('jwt');
-            jwtCookie.value = response.jwt;
-
+            useSessionJwt(sessionId).value = results.response.jwt;
             navigateTo(`/${sessionId}`);
         }
     } catch (error) {
-        console.error(error);
+        const { status, retryAfter } = apiError(error);
+        formattedCode.value = '';
+        code.value = '';
+        if (status === 429) {
+            startWait(retryAfter || 60);
+        } else if (status === 401) {
+            errorMessage.value = 'Wrong code. The code changes every minute – ask the host for the current one.';
+        } else if (status === 404) {
+            errorMessage.value = 'This session doesn\'t exist anymore.';
+        } else {
+            errorMessage.value = 'Something went wrong. Please try again.';
+        }
     }
 };
-
-const encodeSha256 = async (input) => {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(input);
-
-    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    const hash = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-
-    return hash;
-}
 
 onMounted(async () => {
     try {
@@ -90,4 +107,6 @@ onMounted(async () => {
         navigateTo('/');
     }
 });
+
+onUnmounted(() => clearInterval(waitTimer));
 </script>

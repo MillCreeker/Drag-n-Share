@@ -34,6 +34,7 @@ services:
             DATABASE_PASSWORD: ${DATABASE_PASSWORD}
             JWT_KEY: ${JWT_KEY}
             CORS_ORIGIN: https://${WEB_HOST}
+            CLIENT_IP_SOURCE: RightmostXForwardedFor
             RUST_LOG: info
         healthcheck:
             test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7878/"]
@@ -61,6 +62,7 @@ services:
             DATABASE_PASSWORD: ${DATABASE_PASSWORD}
             JWT_KEY: ${JWT_KEY}
             CORS_ORIGIN: https://${WEB_HOST}
+            CLIENT_IP_SOURCE: RightmostXForwardedFor
             RUST_LOG: info
         healthcheck:
             test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7879/"]

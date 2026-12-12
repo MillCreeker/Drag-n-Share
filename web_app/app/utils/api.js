@@ -1,39 +1,46 @@
 import { nextTick } from "vue";
-import { storeFile } from "./utils";
+import { storeFile, deleteEntry } from "./utils";
+import { useSessionJwt, useHostSession, authHeader, apiError } from "./session";
 
-export function createSession(files) {
+export async function createSession(files) {
     const config = useRuntimeConfig();
 
-    $fetch(`${config.public.apiUri}/session`, {
-        method: "POST",
-        server: false
-    })
-        .then(async (res) => {
-            const results = JSON.parse(res);
-
-            if (!results.success) {
-                // TODO message
-                return;
-            }
-
-            const response = results.response;
-
-            const jwtCookie = useCookie('jwt');
-            jwtCookie.value = response.jwt;
-
-            if (files) {
-                await nextTick(); // ensure cookie is assigned
-                await uploadFiles(files, response.sessionId);
-            }
-
-            navigateTo(`/${response.sessionId}`);
+    let results;
+    try {
+        const res = await $fetch(`${config.public.apiUri}/session`, {
+            method: "POST",
+            server: false
         });
+        results = JSON.parse(res);
+    } catch (error) {
+        const { status, retryAfter } = apiError(error);
+        if (status === 429) {
+            const minutes = Math.max(1, Math.ceil(retryAfter / 60));
+            alert(`Too many new sessions from your network. Please try again in ${minutes} minute(s).`);
+        } else {
+            console.error(error);
+        }
+        return;
+    }
+
+    if (!results.success) return;
+
+    const response = results.response;
+    useSessionJwt(response.sessionId).value = response.jwt;
+    useHostSession().value = response.sessionId;
+
+    if (files) {
+        await nextTick(); // ensure cookie is assigned
+        await uploadFiles(files, response.sessionId);
+    }
+
+    navigateTo(`/${response.sessionId}`);
 }
 
 export async function getIdForSessionName(sessionName) {
     const config = useRuntimeConfig();
 
-    const res = await $fetch(`${config.public.apiUri}/idForName/${sessionName}`, {
+    const res = await $fetch(`${config.public.apiUri}/idForName/${encodeURIComponent(sessionName)}`, {
         server: false
     });
 
@@ -48,8 +55,6 @@ export async function getIdForSessionName(sessionName) {
 export async function uploadFiles(files, sessionId) {
     const config = useRuntimeConfig();
 
-    const jwtCookie = useCookie('jwt');
-
     const body = files.map(f => {
         return {
             name: f.name,
@@ -60,16 +65,14 @@ export async function uploadFiles(files, sessionId) {
     try {
         await $fetch(`${config.public.apiUri}/files/${sessionId}`, {
             method: 'POST',
-            headers: {
-                Authorization: `Bearer ${jwtCookie.value}`
-            },
+            headers: authHeader(sessionId),
             body: body,
             server: false
         });
 
         for (let i = 0; i < files.length; i++) {
             const file = files[i];
-            await storeFile(file.name, file.data);
+            await storeFile(fileKey(sessionId, file.name), file.data);
         }
     } catch (error) {
         console.error(error);
@@ -79,13 +82,9 @@ export async function uploadFiles(files, sessionId) {
 export async function getFiles(sessionId) {
     const config = useRuntimeConfig();
 
-    const jwtCookie = useCookie('jwt');
-
     try {
         const res = await $fetch(`${config.public.apiUri}/files/${sessionId}`, {
-            headers: {
-                Authorization: `Bearer ${jwtCookie.value}`
-            },
+            headers: authHeader(sessionId),
             server: false
         });
 
@@ -97,22 +96,25 @@ export async function getFiles(sessionId) {
     } catch (error) {
         console.error(error);
     }
+    return [];
 }
 
 export async function deleteFile(filename, sessionId) {
     const config = useRuntimeConfig();
 
-    const jwtCookie = useCookie('jwt');
-
     try {
-        await $fetch(`${config.public.apiUri}/files/${sessionId}/${filename}`, {
+        await $fetch(`${config.public.apiUri}/files/${sessionId}/${encodeURIComponent(filename)}`, {
             method: 'DELETE',
-            headers: {
-                Authorization: `Bearer ${jwtCookie.value}`
-            },
+            headers: authHeader(sessionId),
             server: false
         });
+        await deleteEntry(fileKey(sessionId, filename));
     } catch (error) {
         console.error(error);
     }
+}
+
+/** IndexedDB key of an uploaded file. */
+export function fileKey(sessionId, filename) {
+    return `${sessionId}/${filename}`;
 }

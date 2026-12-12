@@ -31,7 +31,7 @@ const { filename, size, isOwner, cbRefresh, cbDownload, totalChunks, currChunk, 
 let convSize = ref('');
 
 const _deleteFile = async () => {
-    const sessionId = route.path.split('/')[1];
+    const sessionId = route.params.sessionId;
     await deleteFile(filename, sessionId);
     cbRefresh();
 };

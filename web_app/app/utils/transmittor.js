@@ -1,11 +1,13 @@
 import { nextTick } from "vue";
-import { generateKeyPair, deriveSharedSecret, convertKeyToBase64, importKeyFromBase64, exportPrivateKeyToBase64, importPrivateKeyFromBase64, exportSharedSecretToBase64, importSharedSecretFromBase64, generateIv, ivToBase64, base64ToIv, arrayBufferToHex, hexToArrayBuffer, encryptData, decryptData, downloadDataUrl, getFile, storeLargeString, getLargeString } from '~/utils/utils';
+import { generateKeyPair, deriveSharedSecret, convertKeyToBase64, importKeyFromBase64, exportPrivateKeyToBase64, importPrivateKeyFromBase64, exportSharedSecretToBase64, importSharedSecretFromBase64, generateIv, ivToBase64, base64ToIv, arrayBufferToHex, hexToArrayBuffer, encryptData, decryptData, downloadDataUrl, getFile, storeLargeString, getLargeString, deleteEntry } from '~/utils/utils';
+import { useSessionJwt, currentSessionId } from '~/utils/session';
+import { fileKey } from '~/utils/api';
 
 const chunkSize = 32768;
 
 export function trnsRegister(socket) {
     console.log('trnsRegister');
-    const jwtCookie = useCookie('jwt');
+    const jwtCookie = useSessionJwt(currentSessionId());
 
     socket.send(JSON.stringify({
         jwt: jwtCookie.value,
@@ -16,7 +18,7 @@ export function trnsRegister(socket) {
 
 export async function trnsRequestFile(socket, filename) {
     console.log('trnsRequestFile');
-    const jwtCookie = useCookie('jwt');
+    const jwtCookie = useSessionJwt(currentSessionId());
 
     const keyPair = await generateKeyPair();
 
@@ -88,7 +90,7 @@ async function trnsHandleAcknowledgeFileRequest(socket, requestId, data) {
 
     await nextTick(); // ensure cookie is assigned
 
-    const file = await getFile(filename);
+    const file = await getFile(fileKey(currentSessionId(), filename));
     const amountOfChunks = Math.ceil(file.length / chunkSize);
 
     await trnsAcknwoledgeFileRequest(socket, requestId, base64PublicKey, amountOfChunks, filename);
@@ -139,7 +141,7 @@ async function trnsHandleSendNextChunk(socket, requestId, data) {
 
     const requestIdCookie = useCookie(requestId);
 
-    const file = await getFile(requestIdCookie.value);
+    const file = await getFile(fileKey(currentSessionId(), requestIdCookie.value));
 
     const cutOff = chunkNr * chunkSize;
     const chunk = file.slice((chunkNr - 1) * chunkSize, cutOff);
@@ -180,6 +182,7 @@ async function trnsHandleAddChunk(socket, requestId, data) {
 
                 const requestIdCookie = useCookie(requestId);
                 downloadDataUrl(decodedFile, requestIdCookie.value);
+                await deleteEntry(`${requestId}-file`);
             }
         })
         .catch(async (error) => {
@@ -194,7 +197,7 @@ async function trnsHandleAddChunk(socket, requestId, data) {
 
 async function trnsAcknwoledgeFileRequest(socket, requestId, publicKey, amountOfChunks, filename) {
     console.log('trnsAcknwoledgeFileRequest');
-    const jwtCookie = useCookie('jwt');
+    const jwtCookie = useSessionJwt(currentSessionId());
 
     socket.send(JSON.stringify({
         jwt: jwtCookie.value,
@@ -210,7 +213,7 @@ async function trnsAcknwoledgeFileRequest(socket, requestId, publicKey, amountOf
 
 async function trnsReadyForFileTransfer(socket, requestId) {
     console.log('trnsReadyForFileTransfer');
-    const jwtCookie = useCookie('jwt');
+    const jwtCookie = useSessionJwt(currentSessionId());
 
     socket.send(JSON.stringify({
         jwt: jwtCookie.value,
@@ -223,7 +226,7 @@ async function trnsReadyForFileTransfer(socket, requestId) {
 
 async function trnsAddChunk(socket, requestId, isLastChunk, chunkNr, hexChunk, iv) {
     console.log('trnsAddChunk');
-    const jwtCookie = useCookie('jwt');
+    const jwtCookie = useSessionJwt(currentSessionId());
 
     socket.send(JSON.stringify({
         jwt: jwtCookie.value,
@@ -240,7 +243,7 @@ async function trnsAddChunk(socket, requestId, isLastChunk, chunkNr, hexChunk, i
 
 async function trnsReceivedChunk(socket, requestId, chunkNr) {
     console.log('trnsReceivedFile');
-    const jwtCookie = useCookie('jwt');
+    const jwtCookie = useSessionJwt(currentSessionId());
 
     socket.send(JSON.stringify({
         jwt: jwtCookie.value,

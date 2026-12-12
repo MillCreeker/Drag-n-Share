@@ -15,7 +15,7 @@ Ping for health check.
 
 ## GET /session
 
-Retreives session if JWT indicates that the user already hosts a session.
+Read-only. Returns the session the JWT's user hosts, with the current access code (rotates every minute).
 
 ### Headers
 
@@ -29,14 +29,16 @@ Retreives session if JWT indicates that the user already hosts a session.
     "response": {
         "sessionName": String,
         "sessionId": String,
-        "accessCode": String
+        "accessCode": String (6 digits),
+        "codeExpiresIn": Number (seconds until the next code),
+        "forcedCodeRotations": Number (how often too many wrong codes replaced the code)
     }
 }
 ```
 
 ## POST /session
 
-Creates a new session.
+Creates a new session. Max 10 per client IP per hour, then `429` with `Retry-After`.
 
 ### Returns
 
@@ -47,6 +49,7 @@ Creates a new session.
         "sessionName": String,
         "sessionId": String,
         "accessCode": String,
+        "codeExpiresIn": Number,
         "jwt": String
     }
 }
@@ -54,7 +57,7 @@ Creates a new session.
 
 ## GET /idForName/:session_name
 
-Get sessionId for sessionName.
+Get sessionId for sessionName (case-insensitive).
 
 ### Returns
 
@@ -84,11 +87,52 @@ Returns session metadata.
 
 ## GET /access/:sessionId
 
-Join a session.
+Join a session. The current and the previous minute's code are accepted.
+`401` for a wrong code; `429` with `Retry-After` after 5 wrong codes per IP per minute.
+20 wrong codes per session within 10 minutes replace the code.
 
 ### Headers
 
-`Authorization: <access code encoded with SHA256>`
+`Authorization: <6-digit access code>` (spaces are ignored)
+
+### Returns
+
+```JSON
+{
+    "success": true,
+    "response": {
+        "jwt": String
+    }
+}
+```
+
+## POST /session/:sessionId/code
+
+Host only. Replaces the access code immediately.
+
+### Headers
+
+`Authorization: Bearer <JWT>`
+
+### Returns
+
+```JSON
+{
+    "success": true,
+    "response": {
+        "accessCode": String,
+        "codeExpiresIn": Number
+    }
+}
+```
+
+## POST /session/:sessionId/keepalive
+
+Host or guest. Called every minute while the page is open: extends the session and returns a renewed JWT.
+
+### Headers
+
+`Authorization: Bearer <JWT>`
 
 ### Returns
 
@@ -103,9 +147,8 @@ Join a session.
 
 ## PUT /session/:sessionId
 
-Only possible, if the JWT indicates the user is the owner of the session.
-Create a new accessCode.
-Optionally update session name.
+Host only. Renames the session: trimmed, 1–32 letters, digits, spaces or `-` (`400` otherwise);
+`409` if another session uses the name (case-insensitive). The access code is not changed.
 
 ### Headers
 
@@ -125,15 +168,13 @@ Optionally update session name.
 {
     "success": true,
     "response": {
-        "accessCode": String
+        "sessionName": String
     }
 }
 ```
-
 ## DELETE /session/:sessionId
 
-Only possible, if the JWT indicates the user is the owner of the session.
-Permanently deletes a session.
+Host only. Permanently deletes a session and all its keys (files, users, file requests, transfer state, attempt counters).
 
 ### Headers
 

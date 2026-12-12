@@ -24,6 +24,7 @@ services:
             DATABASE_PASSWORD: ${DATABASE_PASSWORD}
             JWT_KEY: ${JWT_KEY:?run init-env first}
             CORS_ORIGIN: http://localhost
+            CLIENT_IP_SOURCE: RightmostXForwardedFor
             RUST_LOG: info
         volumes:
             - ./api/src:/api/src
