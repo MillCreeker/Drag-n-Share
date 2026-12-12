@@ -7,7 +7,7 @@ use axum::{
 
 use tokio::net::TcpListener;
 
-use axum_client_ip::{SecureClientIp, SecureClientIpSource};
+use axum_client_ip::{ClientIp, ClientIpSource};
 use tower_http::cors::{Any, CorsLayer};
 
 use serde::{Deserialize, Serialize};
@@ -42,25 +42,25 @@ async fn main() {
     let app = Router::new()
         .route("/", get(ping))
         .route("/session", get(get_session).post(create_session))
-        .route("/idForName/:session_name", get(get_id_for_session_name))
-        .route("/access/:session_id", get(join_session))
+        .route("/idForName/{session_name}", get(get_id_for_session_name))
+        .route("/access/{session_id}", get(join_session))
         .route(
-            "/session/:session_id",
+            "/session/{session_id}",
             get(get_session_metadata)
                 .put(update_session)
                 .delete(delete_session),
         )
         .route(
-            "/files/:session_id",
+            "/files/{session_id}",
             get(get_all_file_metadata_in_session).post(add_files),
         )
         .route(
-            "/files/:session_id/:file_name",
+            "/files/{session_id}/{file_name}",
             get(get_file_metadata).delete(delete_file),
         )
         .with_state(redis_connection_manager)
         .layer(cors)
-        .layer(SecureClientIpSource::ConnectInfo.into_extension());
+        .layer(ClientIpSource::ConnectInfo.into_extension());
 
     axum::serve(
         listener,
@@ -71,9 +71,9 @@ async fn main() {
 }
 
 async fn ping(// rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm, &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm, &client_ip).await?;
 
     let timestamp = utils::get_current_timestamp();
 
@@ -89,10 +89,10 @@ async fn ping(// rcm: State<ConnectionManager>,
 
 async fn get_session(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     headers: HeaderMap,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
 
     let claims = utils::decode_jwt_from_header(&headers)?;
     let session_id = claims.aud;
@@ -131,11 +131,11 @@ async fn get_session(
 
 async fn create_session(
     rcm: State<ConnectionManager>,
-    secure_ip: SecureClientIp,
+    client_ip: ClientIp,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
 
-    let key = format!("created.sessions:{}", &secure_ip.0);
+    let key = format!("created.sessions:{}", &client_ip.0);
     if utils::redis_handler::exists(rcm.clone(), &key).await? {
         return Err((
             StatusCode::CONFLICT,
@@ -162,7 +162,7 @@ async fn create_session(
     let items = [("name", session_name.as_str()), ("code", &encrypted_code)];
     utils::redis_handler::hset_multiple(rcm.clone(), &key, &items, None).await?;
 
-    let key = format!("created.sessions:{}", &secure_ip.0);
+    let key = format!("created.sessions:{}", &client_ip.0);
     utils::redis_handler::set(rcm, &key, &session_id, None).await?;
 
     Ok((
@@ -182,10 +182,10 @@ async fn create_session(
 
 async fn get_id_for_session_name(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     Path(session_name): Path<String>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
 
     let key = format!("session:{}", session_name);
 
@@ -216,10 +216,10 @@ async fn get_id_for_session_name(
 
 async fn get_session_metadata(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
     utils::check_session_exists(rcm.clone(), &session_id).await?;
 
     let key = format!("session:{}", session_id);
@@ -239,14 +239,14 @@ async fn get_session_metadata(
 
 async fn join_session(
     rcm: State<ConnectionManager>,
-    secure_ip: SecureClientIp,
+    client_ip: ClientIp,
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
     info!("Testing");
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
     utils::check_session_exists(rcm.clone(), &session_id).await?;
-    let key = format!("access.attempts:{}:{}", session_id, secure_ip.0);
+    let key = format!("access.attempts:{}:{}", session_id, client_ip.0);
     if utils::redis_handler::get(rcm.clone(), &key).await? == "5" {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -264,7 +264,7 @@ async fn join_session(
     let code = utils::redis_handler::hget(rcm.clone(), &key, "code").await?;
 
     if encrypted_code != code {
-        let key = format!("access.attempts:{}:{}", session_id, secure_ip.0);
+        let key = format!("access.attempts:{}:{}", session_id, client_ip.0);
         utils::redis_handler::incr(rcm, &key, Some(10)).await?;
 
         return Err((
@@ -298,12 +298,12 @@ struct SessionNameBody {
 
 async fn update_session(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     Json(session_name_body): Json<SessionNameBody>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
     utils::check_session_exists(rcm.clone(), &session_id).await?;
 
     utils::check_user_is_host(&headers, &session_id)?;
@@ -343,16 +343,16 @@ async fn update_session(
 
 async fn delete_session(
     rcm: State<ConnectionManager>,
-    secure_ip: SecureClientIp,
+    client_ip: ClientIp,
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
     utils::check_session_exists(rcm.clone(), &session_id).await?;
 
     utils::check_user_is_host(&headers, &session_id)?;
 
-    let key = format!("created.sessions:{}", secure_ip.0);
+    let key = format!("created.sessions:{}", client_ip.0);
     utils::redis_handler::del(rcm.clone(), &key).await?;
 
     let key = format!("session:{}", session_id);
@@ -391,11 +391,11 @@ struct FileMetadataResponse {
 
 async fn get_all_file_metadata_in_session(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
     utils::check_session_exists(rcm.clone(), &session_id).await?;
 
     let user = utils::check_user_is_in_session(&headers, &session_id)?;
@@ -463,12 +463,12 @@ struct FileMetadataBody {
 
 async fn add_files(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     Json(files): Json<Vec<FileMetadataBody>>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
     utils::check_session_exists(rcm.clone(), &session_id).await?;
 
     let user = utils::check_user_is_in_session(&headers, &session_id)?;
@@ -538,11 +538,11 @@ async fn add_files(
 
 async fn get_file_metadata(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     headers: HeaderMap,
     Path((session_id, file_name)): Path<(String, String)>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
     utils::check_session_exists(rcm.clone(), &session_id).await?;
 
     let user = utils::check_user_is_in_session(&headers, &session_id)?;
@@ -632,11 +632,11 @@ async fn get_file_metadata(
 
 async fn delete_file(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     headers: HeaderMap,
     Path((session_id, file_name)): Path<(String, String)>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    // utils::handle_call_rate_limit(rcm.clone(), &secure_ip).await?;
+    // utils::handle_call_rate_limit(rcm.clone(), &client_ip).await?;
     utils::check_session_exists(rcm.clone(), &session_id).await?;
 
     let user = utils::check_user_is_in_session(&headers, &session_id)?;

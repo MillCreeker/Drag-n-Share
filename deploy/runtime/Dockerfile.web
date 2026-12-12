@@ -1,4 +1,4 @@
-FROM oven/bun:1.1.34-slim
+FROM oven/bun:1.4.5-slim
 WORKDIR /app
 COPY web/.output /app/.output
 ENV HOST=0.0.0.0 PORT=3000

@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use axum_client_ip::SecureClientIpSource;
+use axum_client_ip::ClientIpSource;
 
 use tower_http::cors::{Any, CorsLayer};
 
@@ -56,10 +56,10 @@ async fn main() {
     info!("Listening on: {}", listener.local_addr().unwrap());
 
     let app = Router::new()
-        .route("/session/:session_id", get(ws_handler))
+        .route("/session/{session_id}", get(ws_handler))
         .with_state(redis_connection_manager)
         .layer(cors)
-        .layer(SecureClientIpSource::ConnectInfo.into_extension());
+        .layer(ClientIpSource::ConnectInfo.into_extension());
 
     axum::serve(
         listener,
@@ -78,7 +78,7 @@ struct Request {
 
 async fn ws_handler(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     Path(session_id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
@@ -88,7 +88,7 @@ async fn ws_handler(
 
 async fn ws_handler_inner(
     rcm: State<ConnectionManager>,
-    // secure_ip: SecureClientIp,
+    // client_ip: ClientIp,
     session_id: String,
     mut socket: WebSocket,
 ) {
@@ -128,7 +128,7 @@ async fn ws_handler_inner(
 
             // Handle sending messages from the channel to the WebSocket
             Some(message) = rx.recv() => {
-                if socket.send(Message::Text(message)).await.is_err() {
+                if socket.send(Message::Text(message.into())).await.is_err() {
                     error!("Client disconnected");
                     break;
                 }

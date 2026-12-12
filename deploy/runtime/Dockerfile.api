@@ -1,4 +1,4 @@
-FROM alpine:3.20.3
+FROM alpine:3.25
 WORKDIR /app
 COPY bin/api /app/api
 RUN chmod +x /app/api

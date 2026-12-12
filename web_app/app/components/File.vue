@@ -22,7 +22,7 @@
 
 <script setup>
 import { onMounted } from 'vue';
-import { deleteFile } from '~/public/utils/api';
+import { deleteFile } from '~/utils/api';
 
 const route = useRoute();
 

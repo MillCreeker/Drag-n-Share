@@ -10,8 +10,8 @@ end-to-end encrypted chunks between two browsers while both pages are open.
 
 | Part | Tech | Folder | Port |
 | --- | --- | --- | --- |
-| Web app | Nuxt 3 (Vue 3) + Tailwind, Bun | [web_app/](./web_app/) | 3000 |
-| API: sessions, file metadata, JWT | Rust, axum | [api/src/api.rs](./api/src/api.rs) | 7878 |
+| Web app | Nuxt 4 (Vue 3) + Tailwind, Bun; sources in `web_app/app/` | [web_app/](./web_app/) | 3000 |
+| API: sessions, file metadata, JWT | Rust (edition 2024), axum 0.8 | [api/src/api.rs](./api/src/api.rs) | 7878 |
 | Transmittor: WebSocket relay | Rust, axum | [api/src/transmittor.rs](./api/src/transmittor.rs) | 7879 |
 | Shared Rust code: Redis, JWT, rate limits | Rust | [api/src/lib/](./api/src/lib/) | – |
 | State (ephemeral, keys expire) | Redis | – | 6379 |
@@ -41,7 +41,9 @@ Windows) or Docker Engine with Compose, and a free port 80.
 
 The source folders are mounted into the containers. `cargo watch` (Rust) and the Nuxt dev server reload on changes; both
 poll, because file-change events don't reach containers from Windows folders. The first start compiles all Rust
-dependencies (several minutes); later reloads take seconds.
+dependencies (several minutes); later reloads take seconds. `node_modules` lives in a named volume, so after changing
+`package.json` remove it once (`docker compose down`, `docker volume rm drag-n-share_web-node-modules drag-n-share_web-nuxt`)
+before `docker compose up --build`.
 
 Limitations: host and guest need **separate browsers or profiles** (opening the home page clears the site's storage).
 Phones can't test against `http://<LAN-IP>`, because browsers only offer the encryption API on HTTPS or `localhost`.
@@ -118,8 +120,8 @@ IndexedDB and offers the finished file as a download.
 
 - Each transfer uses an ECDH P-256 key exchange: both sides send their public key through the server (`request-file` /
   `acknowledge-file-request`) and derive the same AES-GCM-256 key. Every chunk is encrypted with a fresh random IV.
-- The server only sees public keys and ciphertext. Code: [utils.js](./web_app/public/utils/utils.js),
-  [transmittor.js](./web_app/public/utils/transmittor.js).
+- The server only sees public keys and ciphertext. Code: [utils.js](./web_app/app/utils/utils.js),
+  [transmittor.js](./web_app/app/utils/transmittor.js).
 - Known weaknesses (being fixed): the keys are stored in cookies, which are sent to the web server; public keys aren't
   authenticated, so a malicious relay could swap them.
 

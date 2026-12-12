@@ -10,8 +10,8 @@
 </template>
 
 <script setup>
-import { uploadFiles, createSession } from '~/public/utils/api';
-import { convertFiles } from '~/public/utils/utils';
+import { uploadFiles, createSession } from '~/utils/api';
+import { convertFiles } from '~/utils/utils';
 const route = useRoute();
 const config = useRuntimeConfig();
 

@@ -1,10 +1,10 @@
 # Dev image. The source is bind-mounted by docker-compose.yml; node_modules and .nuxt live in named volumes.
-FROM oven/bun:1.1.34
+FROM oven/bun:1.4.5
 
 WORKDIR /app
 
-COPY package.json bun.lockb ./
-RUN bun install
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
 EXPOSE 3000
 

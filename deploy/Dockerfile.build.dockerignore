@@ -1,0 +1,8 @@
+# Used by BuildKit for deploy/Dockerfile.build (context = repo root).
+**/node_modules
+**/.nuxt
+**/.output
+**/target
+**/.env
+.deploy
+.git

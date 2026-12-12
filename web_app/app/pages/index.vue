@@ -24,8 +24,8 @@
 </template>
 
 <script setup>
-import { clearStorage } from '~/public/utils/utils';
-import { getIdForSessionName } from '~/public/utils/api';
+import { clearStorage } from '~/utils/utils';
+import { getIdForSessionName } from '~/utils/api';
 import UploadButton from '../components/UploadButton.vue';
 import { onMounted } from 'vue';
 const config = useRuntimeConfig();

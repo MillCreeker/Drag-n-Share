@@ -4,8 +4,8 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
 };
-use axum_client_ip::SecureClientIp;
-use rand::seq::SliceRandom;
+use axum_client_ip::ClientIp;
+use rand::seq::IndexedRandom;
 use redis::aio::ConnectionManager;
 
 use log::error;
@@ -15,7 +15,7 @@ use serde_json::json;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rand::Rng;
+use rand::RngExt;
 use sha256::digest;
 
 use uuid::Uuid;
@@ -32,13 +32,15 @@ pub async fn get_redis_connection_manager(
         .unwrap_or(6379);
 
     // Built without a URL so passwords containing URL-reserved characters work.
-    let client = redis::Client::open(redis::ConnectionInfo {
-        addr: redis::ConnectionAddr::Tcp(database_host, database_port),
-        redis: redis::RedisConnectionInfo {
-            password: (!database_password.is_empty()).then_some(database_password),
-            ..Default::default()
-        },
-    })?;
+    let mut redis_settings = redis::RedisConnectionInfo::default();
+    if !database_password.is_empty() {
+        redis_settings = redis_settings.set_password(database_password);
+    }
+    let connection_info = redis::IntoConnectionInfo::into_connection_info(
+        redis::ConnectionAddr::Tcp(database_host, database_port),
+    )?
+    .set_redis_settings(redis_settings);
+    let client = redis::Client::open(connection_info)?;
 
     let config = redis::aio::ConnectionManagerConfig::new();
 
@@ -57,7 +59,7 @@ const CALL_RATE_LIMIT_SEC: i64 = 1;
 
 pub async fn handle_call_rate_limit(
     rcm: State<ConnectionManager>,
-    ref ip: &SecureClientIp,
+    ref ip: &ClientIp,
 ) -> Result<(), (StatusCode, String)> {
     let ip = ip.0.to_string();
 
@@ -126,7 +128,7 @@ pub async fn get_random_dragon_name(
 
     // first random name
     let dragon_name = dragon_names
-        .choose(&mut rand::thread_rng())
+        .choose(&mut rand::rng())
         .unwrap_or(&dragon_names[0])
         .to_string();
     let key = format!("session:{}", dragon_name);
@@ -171,7 +173,16 @@ pub fn create_jwt(
 ) -> Result<String, (StatusCode, String)> {
     let jwt_key = std::env::var("JWT_KEY").unwrap_or_default();
 
-    let key = EncodingKey::from_secret(jwt_key.as_ref());
+    let key = EncodingKey::from_secret(jwt_key.as_ref()).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({
+                "success": false,
+                "response": "invalid jwt key"
+            })
+            .to_string(),
+        )
+    })?;
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     let claims = Claims {
         aud: session_id.to_string(),
@@ -213,7 +224,16 @@ pub fn decode_jwt(ref jwt: &str) -> Result<Claims, (StatusCode, String)> {
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
     validation.validate_aud = false;
 
-    let key = jsonwebtoken::DecodingKey::from_secret(jwt_key.as_ref());
+    let key = jsonwebtoken::DecodingKey::from_secret(jwt_key.as_ref()).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({
+                "success": false,
+                "response": "invalid jwt key"
+            })
+            .to_string(),
+        )
+    })?;
 
     let decoded_jwt = match jsonwebtoken::decode::<Claims>(&jwt, &key, &validation) {
         Ok(v) => v,
@@ -357,7 +377,7 @@ pub fn get_header(ref headers: &HeaderMap, key: &str) -> Result<String, (StatusC
 }
 
 pub fn get_random_six_digit_code() -> String {
-    let code = rand::thread_rng().gen_range(1..999999);
+    let code = rand::rng().random_range(1..999999);
     let code_str = format!("{:06}", code);
 
     code_str

@@ -60,8 +60,8 @@
 </template>
 
 <script setup>
-import { getFiles } from '~/public/utils/api';
-import { trnsRegister, trnsRequestFile, trnsWsHandleMessage } from '~/public/utils/transmittor';
+import { getFiles } from '~/utils/api';
+import { trnsRegister, trnsRequestFile, trnsWsHandleMessage } from '~/utils/transmittor';
 import DropArea from '../components/DropArea.vue';
 import UploadButton from '../components/UploadButton.vue';
 const config = useRuntimeConfig();
