@@ -1,22 +1,30 @@
 # Builds all deployable artifacts. Used by deploy.sh:
 #   docker build -f deploy/Dockerfile.build --output .deploy/build .
 # Result: .deploy/build/{api,transmittor,web/.output}
+#
+# The cargo registry, the Rust target dir and the bun cache are BuildKit cache mounts. They survive between builds,
+# so a code change only recompiles the changed crate instead of every dependency.
 
 FROM rust:1.82.0-alpine AS rust
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY api/Cargo.toml api/Cargo.lock ./
 COPY api/src ./src
-RUN cargo build --release --bins --locked
+RUN --mount=type=cache,id=dns-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=dns-cargo-target,target=/src/target \
+    cargo build --release --bins --locked \
+    && mkdir -p /out \
+    && cp target/release/api target/release/transmittor /out/
 
 FROM oven/bun:1.1.34 AS web
 WORKDIR /app
 COPY web_app/package.json web_app/bun.lockb ./
-RUN bun install
+RUN --mount=type=cache,id=dns-bun-cache,target=/root/.bun/install/cache \
+    bun install
 COPY web_app/ ./
 RUN rm -f .env && bun run build
 
 FROM scratch
-COPY --from=rust /src/target/release/api /api
-COPY --from=rust /src/target/release/transmittor /transmittor
+COPY --from=rust /out/api /api
+COPY --from=rust /out/transmittor /transmittor
 COPY --from=web /app/.output /web/.output

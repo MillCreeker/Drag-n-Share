@@ -25,10 +25,15 @@ use jsonwebtoken::{self, EncodingKey};
 pub async fn get_redis_connection_manager(
 ) -> Result<redis::aio::ConnectionManager, redis::RedisError> {
     let database_password = std::env::var("DATABASE_PASSWORD").unwrap_or_default();
+    let database_host = std::env::var("DATABASE_HOST").unwrap_or_else(|_| "database".to_string());
+    let database_port = std::env::var("DATABASE_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(6379);
 
     // Built without a URL so passwords containing URL-reserved characters work.
     let client = redis::Client::open(redis::ConnectionInfo {
-        addr: redis::ConnectionAddr::Tcp("database".to_string(), 6379),
+        addr: redis::ConnectionAddr::Tcp(database_host, database_port),
         redis: redis::RedisConnectionInfo {
             password: (!database_password.is_empty()).then_some(database_password),
             ..Default::default()

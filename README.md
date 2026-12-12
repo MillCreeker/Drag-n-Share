@@ -1,113 +1,129 @@
 # Drag-n-Share
 
-## Prerequisites
+Share files between devices without storing them on a server. Files stay in the sender's browser; the server only relays
+end-to-end encrypted chunks between two browsers while both pages are open.
 
-The services are intended to run on a Linux machine.
-Tested on Ubuntu.
+> This README is the technical documentation of how the app works. Keep it up to date with every change to a broad
+> process (architecture, setup, deployment, sessions, transfer, encryption, data model). Minor details don't belong here.
 
-[Docker](https://docs.docker.com/engine/install/) must be installed.
+## Architecture
 
-The following ports must not be in use:
+| Part | Tech | Folder | Port |
+| --- | --- | --- | --- |
+| Web app | Nuxt 3 (Vue 3) + Tailwind, Bun | [web_app/](./web_app/) | 3000 |
+| API: sessions, file metadata, JWT | Rust, axum | [api/src/api.rs](./api/src/api.rs) | 7878 |
+| Transmittor: WebSocket relay | Rust, axum | [api/src/transmittor.rs](./api/src/transmittor.rs) | 7879 |
+| Shared Rust code: Redis, JWT, rate limits | Rust | [api/src/lib/](./api/src/lib/) | – |
+| State (ephemeral, keys expire) | Redis | – | 6379 |
+| Reverse proxy (host-based routing) | nginx locally, Caddy in production | [nginx/](./nginx/), [deploy/edge/](./deploy/edge/) | 80 / 443 |
 
--   80
--   3000
--   6379
--   7878
--   7879
+| Environment | Web | API | Transmittor |
+| --- | --- | --- | --- |
+| Local | `http://localhost` | `http://api.localhost` | `ws://trns.localhost` |
+| PROD | `https://drag-n-share.com` | `https://api.drag-n-share.com` | `wss://trns.drag-n-share.com` |
+| DEV (on hold) | `https://dev.drag-n-share.com` | `https://api-dev.drag-n-share.com` | `wss://trns-dev.drag-n-share.com` |
 
-## Instructions
+Configuration comes from environment variables: `DATABASE_PASSWORD`, `JWT_KEY`, `DATABASE_HOST` (default `database`),
+`RUST_LOG` for the Rust services; `NUXT_PUBLIC_API_URI`, `NUXT_PUBLIC_WS_URI`, `NUXT_PUBLIC_TRNS_URI` for the web app
+(read at start, so one build serves every environment).
 
-### Setup
+## Local development
 
-Simply run `./setup.sh [dev|prod]` to launch the application in either development or production mode.
+Works the same on Windows, Linux and macOS. Needs [Docker Desktop](https://docs.docker.com/desktop/) (WSL2 backend on
+Windows) or Docker Engine with Compose, and a free port 80.
 
-### Explanation
+1. Create `.env` with random local secrets (an existing file is kept):
+    - Windows (PowerShell): `powershell -ExecutionPolicy Bypass -File .\init-env.ps1`
+    - Linux / macOS / Git Bash: `./init-env.sh`
+2. `docker compose up --build`
+3. Open [http://localhost](http://localhost). Browsers resolve `*.localhost` automatically; other tools may need the
+   hostnames in the hosts file.
 
-The bash script creates/overrides the necessary [redis.conf](./database/redis.conf) and [.env](./api/.env) files.
-This simply defines the Redis password and JWT key.
-Afterwards it launches all microservices using `sudo docker compose --profile [dev|prod] up`.
+The source folders are mounted into the containers. `cargo watch` (Rust) and the Nuxt dev server reload on changes; both
+poll, because file-change events don't reach containers from Windows folders. The first start compiles all Rust
+dependencies (several minutes); later reloads take seconds.
 
-## Dev vs Prod
+Limitations: host and guest need **separate browsers or profiles** (opening the home page clears the site's storage).
+Phones can't test against `http://<LAN-IP>`, because browsers only offer the encryption API on HTTPS or `localhost`.
 
-Dev containers use volumes to automatically reload upon file changes.
-Prod containers aim at minimizing their size by a) not watching for file changes and b) compiling to a single script and executing that on a minimal container image.
+## Deployment
 
-[nginx](./nginx/) uses either localhost or drag-n-share.com for its reverse proxy depening on the mode.
+Run from Git Bash (Windows) or a Linux/macOS shell:
 
-## [API](./api/)
+```sh
+./deploy.sh prod            # or: dev
+./deploy.sh prod --dry-run  # build and list the files, don't push
+```
 
-Consists of 2 microservices written in [Rust}(https://www.rust-lang.org/).
+1. **Build** inside Docker ([deploy/Dockerfile.build](./deploy/Dockerfile.build)): static Rust binaries (musl) and the Nuxt
+   `.output`. Cargo and Bun caches persist between builds, so a code change only recompiles the app, not its dependencies.
+2. **Assemble** the build output with [deploy/runtime/](./deploy/runtime/) (compose file, tiny runtime Dockerfiles, the
+   deploy workflow with the environment's hostnames filled in).
+3. **Push** it as one fresh commit (force push) to `MillCreeker/drag-n-share-prod` (or `-dev`). No source code, no secrets.
+   `prod` requires a clean working tree and a typed confirmation.
+4. That repo's GitHub Action (`hostinger/deploy-on-vps`) tells Hostinger to (re)deploy the compose project on the VPS,
+   passing hostnames plus `DATABASE_PASSWORD` / `JWT_KEY` from the repo's Actions secrets. The VPS only copies the
+   pre-built files into small images.
+5. A shared caddy-docker-proxy ([deploy/edge/](./deploy/edge/)) owns ports 80/443, gets certificates automatically and routes
+   each hostname to the container with the matching `caddy` label. App stacks publish no ports.
 
-### [api.rs](./api/src/api.rs)
+## Sessions and access
 
-Handles the sessions.
-Uses JWT to authenticate users.
+**Host**
+1. Dropping or selecting files on the home page calls `POST /session`: the API creates a session with a random name, a
+   6-digit access code and a JWT (1 h) identifying the host. One session per IP.
+2. Each file's metadata (name, size) is registered with `POST /files/:sessionId`. The file content never leaves the browser
+   until someone requests it.
+3. The host page shows name and code via `GET /session`. Currently this **generates a new code on every call** (page load,
+   refresh, every upload/delete, rename), because only the code's SHA-256 hash is stored.
+4. All Redis keys of a session expire 5 minutes after the last prolonging action (rename or file request).
 
-### [transmittor.rs](./api/src/transmittor.rs)
+**Guest**
+1. Enters the session name → `GET /idForName/:name` → session id.
+2. Enters the code → `GET /access/:sessionId` with `Authorization: sha256(code)` → guest JWT. Wrong attempts are rate
+   limited per IP.
+3. Lists files and starts downloads. Guests can add files too; every participant can act as sender or receiver.
 
-Handles the file transmission process using a websocket.
-Uses the same JWT from the API to authenticate users.
+## File transfer
 
-## [Web App](./web_app/)
+The transfer is asynchronous: both browsers keep a WebSocket to the transmittor (`/session/:sessionId`), and neither
+talks to the other directly. Every message carries the JWT. The server holds the state of each transfer in Redis and
+drives it forward; each side only reacts to the command it receives.
 
-A [Nuxt3](https://nuxt.com/) ([Vue](https://vuejs.org/)) app using [Tailwind CSS](https://tailwindcss.com/) for styling.
+**S** = sender (has the file), **R** = receiver (requested it).
 
-It has some utility scripts in the [utils folder](./web_app/public/utils/).
+```
+R → server   register                    (both sides do this once; starts a listener for the user)
+R → server   request-file                (filename + R's public key)
+server → S   acknowledge-file-request    (S finds the file, derives the shared key)
+S → server   acknowledge-file-request    (S's public key + number of chunks)
+server → R   prepare-for-file-transfer   (R derives the shared key)
+R → server   ready-for-file-transfer
+loop until the last chunk:
+  server → S   send-next-chunk  (chunk n)
+  S → server   add-chunk        (encrypted chunk n + IV)
+  server → R   add-chunk
+  R → server   received-chunk
+```
 
-## File Transmission Process
+How the server moves data: it doesn't forward messages between sockets directly. A received command is written to Redis
+(e.g. the current chunk under `chunk:<requestId>`); each user's listener polls Redis every 100 ms and sends whatever
+became due to its own socket. So every chunk passes sender → server → Redis → server → receiver, one chunk (32 KiB) at a
+time (stop-and-wait).
 
-This is arguably the most important part of the application.
-It is a complicated piece of architecture due to its asynchronous nature.
-
-It mainly involves these files:
-
--   [transmittor.rs](./api/src/transmittor.rs)
--   [transmittor.js](./web_app/public/utils/transmittor.js)
-    -   used in [\[sessionId.vue\]](./web_app/pages/[sessionId].vue)
-
-The interface/data structure parts can be found in their respective folders:
-
--   [API README](./api/README.md)
--   [DB README](./database/README.md)
-
-### Process
-
-#### Definitions
-
--   **Client S**: sender/provider of the file
--   **Client R**: receiver/requester of the file
-
----
-
--   A websocket connection is established for both clients, respectively
--   The clients call the `register` function in order to be registered on the server
-    -   This starts a listening process
--   _Client S_ "uploads" a file.
-    -   This registeres it in the session and makes it available for other clients
-    -   It is also stored in the indexed database on the browser
--   _Client R_ requests a file using the `request-file` command
--   The server sends the `acknowledge-file-request` comamnd to _Client S_
--   _Client S_ sends the `acknowledge-file-request` command to the server
--   The server sends the `prepare-for-file-transfer` command to _Client R_
--   _Client R_ sends the `ready-for-file-transfer` command to the server
--   Then, the file transmission process starts until every file chunk has been transmitted:
-
--   The server sends the `send-next-chunk` command to _Client S_
--   _Client S_ sends the `add-chunk` command to the server
--   The server sends the `add-chunk` command to _Client R_
--   _Client R_ appends the chunk to its file string
--   _Client R_ sends the `received-chunk` command to the server
--   repeat ...
+On the sender, files are kept in IndexedDB (as base64) and sliced into chunks on request. The receiver appends chunks in
+IndexedDB and offers the finished file as a download.
 
 ## Encryption
 
-The transmitted chunks are encrypted using the AES-GCM 256 algorithm.
-The keys are derived from the ECDH P-256 algorithm.
-The public keys are sent to the other client during the `acknowledge-file-request` and `prepare-for-file-transfer`, respectively in order to derive the shared secret.
-The secret is used to 1) encrypt and 2) decrypt the chunks.
+- Each transfer uses an ECDH P-256 key exchange: both sides send their public key through the server (`request-file` /
+  `acknowledge-file-request`) and derive the same AES-GCM-256 key. Every chunk is encrypted with a fresh random IV.
+- The server only sees public keys and ciphertext. Code: [utils.js](./web_app/public/utils/utils.js),
+  [transmittor.js](./web_app/public/utils/transmittor.js).
+- Known weaknesses (being fixed): the keys are stored in cookies, which are sent to the web server; public keys aren't
+  authenticated, so a malicious relay could swap them.
 
-The code for this is found in the [utils.js](./web_app/public/utils/utils.js) file.
+## Data
 
-This means that no chunk is neither readable on the server or on its way from/to the server. Only the clients can read the chunks.
-Further security is added, by encrypting the chunks using an IV, which is randomly generated for each chunk and added to the request.
-This ensures that the original keys can not be derived by the encrypted chunks themselves.
+All server state lives in Redis and expires; no file content is stored on the server. Keys: [database/README.md](./database/README.md).
+HTTP and WebSocket message formats: [api/README.md](./api/README.md).

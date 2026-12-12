@@ -28,6 +28,12 @@ export default defineNuxtConfig({
             ],
         },
     },
+    // File-change events don't cross the Windows/WSL2 bind-mount boundary, so the dev container polls.
+    vite: {
+        server: {
+            watch: { usePolling: process.env.CHOKIDAR_USEPOLLING === "true" },
+        },
+    },
     runtimeConfig: {
         public: {
             apiUri: process.env.NUXT_PUBLIC_API_URI,
