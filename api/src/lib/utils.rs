@@ -26,8 +26,14 @@ pub async fn get_redis_connection_manager(
 ) -> Result<redis::aio::ConnectionManager, redis::RedisError> {
     let database_password = std::env::var("DATABASE_PASSWORD").unwrap_or_default();
 
-    let redis_conn_url = format!("redis://:{}@database:6379/", database_password);
-    let client = redis::Client::open(redis_conn_url)?;
+    // Built without a URL so passwords containing URL-reserved characters work.
+    let client = redis::Client::open(redis::ConnectionInfo {
+        addr: redis::ConnectionAddr::Tcp("database".to_string(), 6379),
+        redis: redis::RedisConnectionInfo {
+            password: (!database_password.is_empty()).then_some(database_password),
+            ..Default::default()
+        },
+    })?;
 
     let config = redis::aio::ConnectionManagerConfig::new();
 
