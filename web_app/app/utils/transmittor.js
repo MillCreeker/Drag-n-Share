@@ -171,24 +171,26 @@ async function trnsHandleAddChunk(socket, requestId, data) {
 
     const chunk = await decryptData(secret, iv, encryptedChunk);
 
-    getLargeString(`${requestId}-file`)
-        .then(async (file) => {
-            file = `${file}${chunk}`;
-            await storeLargeString(`${requestId}-file`, file);
-
-            if (isLastChunk) {
-                const fileParts = file.split(',');
-                const decodedFile = atob(fileParts[1]);
-
-                const requestIdCookie = useCookie(requestId);
-                downloadDataUrl(decodedFile, requestIdCookie.value);
-                await deleteEntry(`${requestId}-file`);
-            }
-        })
-        .catch(async (error) => {
+    // The first chunk has no stored entry yet; it must still go through the isLastChunk check,
+    // otherwise single-chunk files never download (T-9).
+    const previous = chunkNr === 1
+        ? ''
+        : await getLargeString(`${requestId}-file`).catch((error) => {
             console.error(error);
-            await storeLargeString(`${requestId}-file`, chunk);
+            return '';
         });
+    const file = `${previous}${chunk}`;
+
+    if (isLastChunk) {
+        const fileParts = file.split(',');
+        const decodedFile = atob(fileParts[1]);
+
+        const requestIdCookie = useCookie(requestId);
+        downloadDataUrl(decodedFile, requestIdCookie.value);
+        await deleteEntry(`${requestId}-file`);
+    } else {
+        await storeLargeString(`${requestId}-file`, file);
+    }
 
     await trnsReceivedChunk(socket, requestId, chunkNr);
 }

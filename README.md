@@ -46,8 +46,9 @@ dependencies (several minutes); later reloads take seconds. `node_modules` lives
 `package.json` remove it once (`docker compose down`, `docker volume rm drag-n-share_web-node-modules drag-n-share_web-nuxt`)
 before `docker compose up --build`.
 
-Limitations: host and guest need **separate browsers or profiles** (opening the home page clears the site's storage).
-Phones can't test against `http://<LAN-IP>`, because browsers only offer the encryption API on HTTPS or `localhost`.
+Host and guest of the **same** session need separate browsers or profiles: the JWT cookie is per session, so a second
+tab would act as the host. Phones can't test against
+`http://<LAN-IP>`, because browsers only offer the encryption API on HTTPS or `localhost`.
 
 ## Deployment
 
@@ -133,6 +134,10 @@ time (stop-and-wait).
 
 On the sender, files are kept in IndexedDB (as base64) and sliced into chunks on request. The receiver appends chunks in
 IndexedDB and offers the finished file as a download.
+
+Known limitations of this design (all addressed by the planned transfer rewrite): about 50–90 KB/s effective speed, files
+above a few hundred MB fail, one download at a time per guest, the relay listener is per user (a second tab of the same
+user gets no messages), and an aborted transfer blocks that guest's next download until its Redis keys expire (5 min).
 
 ## Encryption
 
