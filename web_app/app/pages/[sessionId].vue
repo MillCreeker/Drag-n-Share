@@ -64,7 +64,8 @@
                         <li v-for="file in files" :key="file.name" class="m-2">
                             <File :filename="file.name" :size="file.size" :isOwner="file.isOwner" :cbRefresh="loadFiles"
                                 :cbDownload="downloadFile" :totalChunks="file.totalChunks || 0"
-                                :currChunk="file.currChunk || 0" :isFullyDownloaded="file.isFullyDownloaded || false" />
+                                :currChunk="file.currChunk || 0" :isFullyDownloaded="file.isFullyDownloaded || false"
+                                :transferError="file.transferError || ''" />
                         </li>
                     </ul>
                 </div>
@@ -82,7 +83,7 @@
 <script setup>
 import { onUnmounted } from 'vue';
 import { getFiles } from '~/utils/api';
-import { trnsRegister, trnsRequestFile, trnsWsHandleMessage } from '~/utils/transmittor';
+import { trnsRegister, trnsRequestFile, trnsHandleMessage, trnsOnProgress, trnsReset } from '~/utils/transmittor';
 import { deleteEntriesWithPrefix } from '~/utils/utils';
 import { useSessionJwt, useHostSession, authHeader, forgetSession, apiError } from '~/utils/session';
 import DropArea from '../components/DropArea.vue';
@@ -243,14 +244,14 @@ const connectToWebSocket = async () => {
         trnsRegister(socket);
     };
 
-    socket.onmessage = async (event) => {
-        const message = JSON.parse(event.data);
-        await trnsWsHandleMessage(socket, message);
-        handleFileProgress(message);
+    const currentSocket = socket;
+    socket.onmessage = (event) => {
+        trnsHandleMessage(currentSocket, event.data).catch((error) => console.error(error));
     };
 
     socket.onclose = () => {
         console.log('Disconnected from WebSocket');
+        trnsReset();
 
         if (closeSocket) return;
         setTimeout(connectToWebSocket, 100);
@@ -314,32 +315,25 @@ const downloadFile = async (filename) => {
     await trnsRequestFile(socket, filename);
 };
 
-const handleFileProgress = async (message) => {
-    const requestId = message.request_id;
-    const data = message.data;
-
-    const fileName = useCookie(requestId).value;
-    if (fileName === undefined) return;
-
-    const file = files.value.find(file => file.name === fileName);
+const handleFileProgress = ({ filename, received, total, done, error }) => {
+    const file = files.value.find(file => file.name === filename);
     if (!file) return;
 
-    switch (message.command) {
-        case 'add-chunk':
-            if (data.is_last_chunk) {
-                file.currChunk = file.totalChunks;
-                file.isFullyDownloaded = true;
-                return;
-            }
-
-            file.isFullyDownloaded = false;
-            file.currChunk = data.chunk_nr;
-            break;
-        case 'prepare-for-file-transfer':
-            file.totalChunks = data.amount_of_chunks;
-            break;
+    if (error) {
+        file.transferError = error;
+        file.currChunk = 0;
+        file.totalChunks = 0;
+        file.isFullyDownloaded = false;
+        return;
     }
+
+    file.transferError = '';
+    file.totalChunks = total;
+    file.currChunk = received;
+    file.isFullyDownloaded = !!done;
 };
+
+trnsOnProgress(handleFileProgress);
 
 onMounted(async () => {
     if (!(await loadData())) return;

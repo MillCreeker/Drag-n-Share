@@ -4,7 +4,10 @@
             :class="isOwner ? 'bg-gray-200' : 'bg-white'">
             <div class="flex items-center">
                 <i class="material-icons text-3xl">attach_file</i>
-                <p class="ml-2 text-lg">{{ filename }} ({{ convSize }})</p>
+                <div class="ml-2 text-left">
+                    <p class="text-lg">{{ filename }} ({{ convSize }})</p>
+                    <p v-if="transferError" class="text-sm text-red-600">{{ transferError }}</p>
+                </div>
             </div>
             <div v-if="isOwner" @click="_deleteFile">
                 <i class="material-icons text-3xl text-red-500 cursor-pointer">close</i>
@@ -12,7 +15,7 @@
             <div v-else>
                 <div class="relative w-full bg-orange-200 rounded-lg h-2" >
                     <div :class="'absolute top-0 left-0 rounded-lg h-2 ' + (isFullyDownloaded ? 'bg-yellow-500' : 'bg-orange-500')"
-                        :style="{ width: `${(currChunk / totalChunks) * 100}%` }"></div>
+                        :style="{ width: `${totalChunks ? (currChunk / totalChunks) * 100 : 0}%` }"></div>
                 </div>
                 <i class="material-icons text-3xl text-orange-500 cursor-pointer" @click="_downloadFile">download</i>
             </div>
@@ -26,7 +29,7 @@ import { deleteFile } from '~/utils/api';
 
 const route = useRoute();
 
-const { filename, size, isOwner, cbRefresh, cbDownload, totalChunks, currChunk, isFullyDownloaded } = defineProps(['filename', 'size', 'isOwner', 'cbRefresh', 'cbDownload', 'totalChunks', 'currChunk', 'isFullyDownloaded']);
+const { filename, size, isOwner, cbRefresh, cbDownload, totalChunks, currChunk, isFullyDownloaded, transferError } = defineProps(['filename', 'size', 'isOwner', 'cbRefresh', 'cbDownload', 'totalChunks', 'currChunk', 'isFullyDownloaded', 'transferError']);
 
 let convSize = ref('');
 

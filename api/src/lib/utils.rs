@@ -505,75 +505,6 @@ pub fn deserialize_data<T: serde::de::DeserializeOwned>(
     }
 }
 
-pub async fn check_user_is_in_file_request(
-    rcm: State<ConnectionManager>,
-    request_id: &String,
-    user_id: &String,
-) -> Result<(), (StatusCode, String)> {
-    let key = format!("file.req.users:{}", &request_id);
-    redis_handler::sismember(rcm, &key, &user_id)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::UNAUTHORIZED,
-                "User not in file request.".to_string(),
-            )
-        })?;
-
-    Ok(())
-}
-
-pub async fn get_user_files(
-    rcm: State<ConnectionManager>,
-    session_id: &String,
-    user_id: &String,
-) -> Result<Vec<String>, String> {
-    let key = format!("files:{}", &session_id);
-    let files = match redis_handler::smembers(rcm.clone(), &key).await {
-        Ok(files) => Some(files),
-        Err(_) => None,
-    };
-
-    if files.is_none() {
-        return Ok(Vec::new());
-    }
-
-    let files = files.unwrap();
-
-    let mut user_files: Vec<String> = Vec::new();
-    for file in files {
-        let key = format!("files:{}:{}", &session_id, &file);
-        let owner_id = match redis_handler::hget(rcm.clone(), &key, "owner.id").await {
-            Ok(owner_id) => Some(owner_id),
-            Err(_) => None,
-        };
-
-        if owner_id.is_none() {
-            continue;
-        }
-        let owner_id = owner_id.unwrap();
-
-        if &owner_id == user_id {
-            user_files.push(file);
-        }
-    }
-
-    Ok(user_files)
-}
-
-pub async fn is_request_ready(rcm: State<ConnectionManager>, request_id: &String) -> bool {
-    let key = format!("file.req.ready:{}", &request_id);
-    let is_ready = match redis_handler::exists(rcm.clone(), &key).await {
-        Ok(exists) => exists,
-        Err(_) => {
-            error!("Failed to check if file request is ready: {}", &request_id);
-            false
-        }
-    };
-
-    is_ready
-}
-
 pub async fn prolong_session(rcm: State<ConnectionManager>, session_id: &String) {
     let key = format!("session:{}", &session_id);
     let session_name = match redis_handler::hget(rcm.clone(), &key, "name").await {
@@ -632,7 +563,7 @@ pub async fn prolong_session(rcm: State<ConnectionManager>, session_id: &String)
 }
 
 /// Deletes every key that belongs to a session: session data, name link, files, users,
-/// file requests, transfer state and access-attempt counters (S-6).
+/// and access-attempt counters (S-6). Transfers live in the transmittor's memory, not in Redis.
 pub async fn delete_session_keys(
     rcm: State<ConnectionManager>,
     session_id: &str,
@@ -646,7 +577,6 @@ pub async fn delete_session_keys(
         session_key,
         format!("files:{}", session_id),
         format!("users:{}", session_id),
-        format!("file.reqs:{}", session_id),
         format!("access.fails:{}", session_id),
     ];
     if !session_name.is_empty() {
@@ -659,33 +589,9 @@ pub async fn delete_session_keys(
 
     for pattern in [
         format!("files:{}:*", session_id),
-        format!("file.reqs:{}:*", session_id),
-        format!("file.req:{}:*", session_id),
         format!("access.attempts:{}:*", session_id),
     ] {
         keys.extend(redis_handler::scan_keys(rcm.clone(), &pattern).await?);
-    }
-
-    let users = redis_handler::smembers(rcm.clone(), &format!("users:{}", session_id)).await?;
-    for user_id in users {
-        for set in ["file.reqs.sender", "file.reqs.receiver"] {
-            let key = format!("{}:{}", set, user_id);
-            for request_id in redis_handler::smembers(rcm.clone(), &key).await? {
-                for prefix in [
-                    "file.req.users",
-                    "file.req.prep",
-                    "file.req.ready",
-                    "chunk.curr",
-                    "chunk.req",
-                    "chunk.sent",
-                    "chunk",
-                    "chunk.is.last",
-                ] {
-                    keys.push(format!("{}:{}", prefix, request_id));
-                }
-            }
-            keys.push(key);
-        }
     }
 
     redis_handler::del_many(rcm, &keys).await

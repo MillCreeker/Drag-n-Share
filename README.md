@@ -102,51 +102,50 @@ every push. Clippy warnings don't fail the build yet. The API integration tests 
 3. Lists files and starts downloads. Guests can add files too; every participant can act as sender or receiver.
 
 **Browser storage:** JWTs are stored per session (cookie `jwt-<sessionId>`); `host-session` lets the home page send a
-returning host back to their session. Uploaded files are kept in IndexedDB under `<sessionId>/<filename>` and removed
-when the session ends. Nothing is wiped globally, so several tabs/sessions in one browser work side by side.
+returning host back to their session. Shared files and received chunks are kept in IndexedDB under `<sessionId>/…` and
+removed when the session ends. Nothing is wiped globally, so several tabs/sessions in one browser work side by side.
 
 ## File transfer
 
-The transfer is asynchronous: both browsers keep a WebSocket to the transmittor (`/session/:sessionId`), and neither
-talks to the other directly. Every message carries the JWT. The server holds the state of each transfer in Redis and
-drives it forward; each side only reacts to the command it receives.
+Both browsers keep a WebSocket to the transmittor (`/session/:sessionId`); neither talks to the other directly. Control
+messages are JSON text frames, file chunks are binary frames. The transmittor keeps each transfer in memory (sender
+socket, receiver socket, number of chunks) and forwards chunks straight from one socket to the other; nothing passes
+through Redis.
 
 **S** = sender (has the file), **R** = receiver (requested it).
 
 ```
-R → server   register                    (both sides do this once; starts a listener for the user)
-R → server   request-file                (filename + R's public key)
-server → S   acknowledge-file-request    (S finds the file, derives the shared key)
-S → server   acknowledge-file-request    (S's public key + number of chunks)
-server → R   prepare-for-file-transfer   (R derives the shared key)
-R → server   ready-for-file-transfer
-loop until the last chunk:
-  server → S   send-next-chunk  (chunk n)
-  S → server   add-chunk        (encrypted chunk n + IV)
-  server → R   add-chunk
-  R → server   received-chunk
+S, R → server   register                    (once per socket)
+R → server      request-file                (filename + R's public key)
+server → R      transfer-started            (the new transfer id)
+server → S      file-requested              (to the file owner's newest socket in the session)
+S → server      accept                      (S's public key, size, number of chunks)
+server → R      file-accepted
+S → R           binary chunks, up to 16 in flight (4 MiB)
+R → S           ack per chunk that is decrypted and stored; each ack lets S send the next chunk
+R → server      complete                    (after the last chunk; server forgets the transfer)
 ```
 
-How the server moves data: it doesn't forward messages between sockets directly. A received command is written to Redis
-(e.g. the current chunk under `chunk:<requestId>`); each user's listener polls Redis every 100 ms and sends whatever
-became due to its own socket. So every chunk passes sender → server → Redis → server → receiver, one chunk (32 KiB) at a
-time (stop-and-wait).
+Either side can `cancel`; if a socket closes, the server fails its transfers and tells the other side
+(`transfer-failed`). A guest can run several downloads at once (up to 16 transfers per socket), and every tab has its own
+socket, so a second tab of the same user works too.
 
-On the sender, files are kept in IndexedDB (as base64) and sliced into chunks on request. The receiver appends chunks in
-IndexedDB and offers the finished file as a download.
-
-Known limitations of this design (all addressed by the planned transfer rewrite): about 50–90 KB/s effective speed, files
-above a few hundred MB fail, one download at a time per guest, the relay listener is per user (a second tab of the same
-user gets no messages), and an aborted transfer blocks that guest's next download until its Redis keys expire (5 min).
+On the sender, shared files are kept as the original `File` (in memory for this tab and, for reloads, in IndexedDB under
+`<sessionId>/<filename>`) and read in 256 KiB slices on demand. The receiver stores each decrypted chunk in IndexedDB
+(`<sessionId>/.recv/<transferId>/<index>`), falls back to memory if IndexedDB refuses (quota, private mode), and at the
+end joins the chunks into one `Blob` and offers it as a download. Neither side holds the whole file in memory or encodes
+it as text, so large files work and the wire overhead is about 0.03 % (headers and tags).
 
 ## Encryption
 
-- Each transfer uses an ECDH P-256 key exchange: both sides send their public key through the server (`request-file` /
-  `acknowledge-file-request`) and derive the same AES-GCM-256 key. Every chunk is encrypted with a fresh random IV.
-- The server only sees public keys and ciphertext. Code: [utils.js](./web_app/app/utils/utils.js),
-  [transmittor.js](./web_app/app/utils/transmittor.js).
-- Known weaknesses (being fixed): the keys are stored in cookies, which are sent to the web server; public keys aren't
-  authenticated, so a malicious relay could swap them.
+- Each transfer uses a fresh ECDH P-256 key pair on both sides; the private keys are generated as non-extractable and
+  never leave memory. The shared secret goes through HKDF-SHA-256 (salt: transfer id) to a non-extractable AES-GCM-256
+  key. Every chunk has a random IV and authenticates its transfer id, index and the total chunk count, so chunks can't
+  be reordered, mixed between transfers or dropped unnoticed.
+- No key is stored in cookies or other storage; keys are dropped when the transfer ends or the page closes.
+- The server only sees public keys and ciphertext. Code: [transmittor.js](./web_app/app/utils/transmittor.js).
+- Known weakness: public keys aren't authenticated, so a malicious relay could swap them (man in the middle). A
+  verification step (e.g. comparing a short code) is not built yet.
 
 ## Data
 

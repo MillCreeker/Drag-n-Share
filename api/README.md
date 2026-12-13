@@ -295,142 +295,57 @@ Ping for health check.
 
 ## GET /session/:sessionId
 
-Connects to a websocket.
-Based on the `command`, a different function is being executed.
+Opens the transfer WebSocket. The `Origin` header must be one of `CORS_ORIGIN`. Messages are limited to about 260 KiB.
 
-The `data` parameter is an object that depends on the `command`.
+### Control messages (JSON text frames)
 
-### Request
-
-Requires a valid JWT of a user who joined the session.
-The `data` attribute has to be stringified.
-
-#### Body
+Client → server. Every message carries a valid JWT for this session; `data` is an object.
 
 ```JSON
 {
     "jwt": String,
     "command": String,
-    "data": String,
+    "data": Object
 }
 ```
 
-#### Returns
+| Command | Sent by | `data` |
+| --- | --- | --- |
+| `register` | both, once per socket | `{}` |
+| `request-file` | receiver | `{ "filename": String, "public_key": String (base64 raw P-256) }` |
+| `accept` | sender | `{ "transfer_id": String, "public_key": String, "size": Number, "chunks": Number }` |
+| `ack` | receiver, per stored chunk | `{ "transfer_id": String, "index": Number }` |
+| `complete` | receiver, after the last chunk | `{ "transfer_id": String }` |
+| `cancel` | either side | `{ "transfer_id": String, "reason": String }` |
+
+Server → client:
 
 ```JSON
 {
-    "success": Boolean,
-    "response": String,
-}
-```
-
-### Commands - Request
-
-#### register
-
-```JSON
-"data": {}
-```
-
-#### request-file
-
-```JSON
-"data": {
-    "public_key": String,
-    "filename": String
-}
-```
-
-#### acknowledge-file-request
-
-```JSON
-"data": {
-    "request_id": String,
-    "public_key": String,
-    "amount_of_chunks": Number,
-    "filename": String,
-}
-```
-
-#### ready-for-file-transfer
-
-```JSON
-"data": {
-    "request_id": String,
-}
-```
-
-#### add-chunk
-
-```JSON
-"data": {
-    "request_id": String,
-    "is_last_chunk": Boolean,
-    "chunk_nr": Number,
-    "chunk": String,
-    "iv": String
-}
-```
-
-#### receive-chunk
-
-```JSON
-"data": {
-    "request_id": String,
-    "chunk_nr": Number,
-}
-```
-
-### Messages
-
-Messages send from the websocket indipendently.
-
-### Sends
-
-```JSON
-{   
-    "request_id": String,
     "command": String,
-    "data": Object,
+    "transfer_id": String | null,
+    "data": Object
 }
 ```
 
-### Commands - Messages
+| Command | Sent to | `data` |
+| --- | --- | --- |
+| `registered` | the socket that registered | `{}` |
+| `transfer-started` | receiver | `{ "filename": String }` (gives the request its `transfer_id`) |
+| `file-requested` | sender (the file owner's newest socket in the session) | `{ "filename": String, "public_key": String }` |
+| `file-accepted` | receiver | `{ "public_key": String, "size": Number, "chunks": Number, "chunk_size": Number }` |
+| `ack` | sender | `{ "index": Number }` |
+| `complete` | sender | `{}` |
+| `transfer-failed` | either side | `{ "reason": String, "filename": String (only without transfer_id) }` |
+| `error` | the socket that sent an invalid message | `{ "message": String }` |
 
-#### acknowledge-file-request
+### Chunks (binary frames)
 
-```JSON
-"data": {
-    "public_key": String,
-    "filename": String,
-}
+Sent by the sender after `accept`, forwarded unchanged to the receiver:
+
+```
+[16 bytes transfer id (UUID)] [4 bytes chunk index, big-endian] [12 bytes IV] [AES-GCM ciphertext + 16-byte tag]
 ```
 
-#### prepare-for-file-transfer
-
-```JSON
-"data": {
-    "public_key": String,
-    "filename": String,
-    "amount_of_chunks": Number
-}
-```
-
-#### send-next-chunk
-
-```JSON
-"data": {
-    "chunk_nr": Number
-}
-```
-
-#### add-chunk
-
-```JSON
-"data": {
-    "is_last_chunk": Boolean,
-    "chunk_nr": Number,
-    "chunk": String,
-    "iv": String
-}
-```
+Chunks hold 256 KiB of plaintext (the last one may be shorter; an empty file is one empty chunk). The server only
+accepts chunks from the transfer's sender, with an index below `chunks`.
