@@ -52,7 +52,11 @@ tab would act as the host. Phones can't test against
 
 ## Deployment
 
-Run from Git Bash (Windows) or a Linux/macOS shell:
+**Windows, one step:** `powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy.ps1` (or the VS Code task "Deploy to PROD").
+It asks for a commit message, commits and pushes your changes, then runs `deploy.sh prod` in Git Bash. Add `-DryRun`
+to only build. Needs Docker Desktop running and Git for Windows.
+
+Directly from Git Bash (Windows) or a Linux/macOS shell:
 
 ```sh
 ./deploy.sh prod            # or: dev
