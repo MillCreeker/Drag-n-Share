@@ -88,8 +88,7 @@
             Drag-n-Share began as part of my 2024 master's thesis
             (<a :href="thesisUrl" target="_blank" rel="noopener noreferrer"
                 class="text-orange-500 underline hover:text-yellow-500">doi.org/10.58023/1127</a>), which covers the
-            motivation and a comparison with other file-sharing tools. The comparison isn't exhaustive and the app has
-            changed since then.
+            motivation and a comparison with other file-sharing tools. Keep in mind the app has changed significantly since then, and the competitor landscape might have evolved.
         </p>
 
         <h2 class="mt-12 text-2xl font-bold text-orange-500">Questions</h2>
