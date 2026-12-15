@@ -31,7 +31,7 @@
                             class="p-2 rounded-lg text-white font-bold tracking-wide bg-yellow-500 transition duration-150 ease-in-out"
                             autofocus style="width: min-content;" v-model="editedName" @blur="isEditing = false" />
                     </form>
-                    <p v-if="renameError" class="mt-2 text-red-600">{{ renameError }}</p>
+                    <p v-if="renameError" class="mt-2 text-red-400">{{ renameError }}</p>
 
                     <button
                         class="absolute top-0 right-0 p-2 rounded-lg text-white font-bold tracking-wide bg-gray-500 hover:bg-gray-700 active:bg-gray-900"
@@ -45,13 +45,13 @@
                         style="text-shadow: -1px -1px 0 black, 1px -1px 0 black, -1px 1px 0 black, 1px 1px 0 black">
                         {{ formattedCode }}
                     </p>
-                    <div class="flex items-center justify-center gap-2 mt-1 text-sm text-gray-600">
+                    <div class="flex items-center justify-center gap-2 mt-1 text-sm text-stone-400">
                         <span>New code in {{ codeExpiresIn }} s</span>
                         <button class="flex items-center hover:text-orange-500" title="New code now" @click="rotateCode">
                             <i class="material-icons text-base">autorenew</i>
                         </button>
                     </div>
-                    <p v-if="forcedCodeRotations > 0" class="mt-1 text-sm text-red-600">
+                    <p v-if="forcedCodeRotations > 0" class="mt-1 text-sm text-red-400">
                         Someone entered too many wrong codes, so the code was replaced
                         ({{ forcedCodeRotations }}×).
                     </p>

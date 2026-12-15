@@ -1,6 +1,6 @@
 <template>
     <div class="flex items-center justify-center">
-        <label for="file-upload" class="flex items-center px-4 py-2 bg-gray-200 rounded-lg cursor-pointer">
+        <label for="file-upload" class="flex items-center px-4 py-2 bg-stone-700 hover:bg-stone-600 rounded-lg cursor-pointer">
             <i class="material-icons text-3xl">upload</i>
             <span class="ml-2">Upload File(s)</span>
         </label>

@@ -13,11 +13,11 @@
 
             <form action="submit" @submit.prevent="joinSession">
                 <input id="sessionInput" type="text" name="session-name" placeholder="Session Name"
-                    class="rounded-lg border-2 border-gray-300 p-2 text-lg transition duration-150 ease-in-out focus:outline-none focus:border-yellow-500"
+                    class="rounded-lg border-2 border-stone-600 p-2 text-lg transition duration-150 ease-in-out focus:outline-none focus:border-yellow-500"
                     v-model="sessionName" :class="showSessionNameInput ? 'scale-1' : 'scale-0'"
                     @blur="toggleSessionNameInput"></input>
             </form>
-            <p v-if="joinError" class="mt-2 text-red-600">{{ joinError }}</p>
+            <p v-if="joinError" class="mt-2 text-red-400">{{ joinError }}</p>
 
             <div class="h-[40vh] md:h-[30vh] lg:h-[30vh]" />
         </DropArea>

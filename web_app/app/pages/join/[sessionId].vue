@@ -12,11 +12,11 @@
         <form @submit.prevent="joinSession">
             <input id="codeInput" type="text" name="code" placeholder="000 000" pattern="[0-9\s]{7}" inputmode="numeric"
                 maxlength="7" :disabled="waitSeconds > 0"
-                class="rounded-lg border-2 border-gray-300 px-0 py-2 text-2xl transition focus:outline-none focus:border-orange-500 text-center"
+                class="rounded-lg border-2 border-stone-600 px-0 py-2 text-2xl transition focus:outline-none focus:border-orange-500 text-center"
                 v-model="formattedCode" @input="formatCode" autofocus>
         </form>
-        <p v-if="waitSeconds > 0" class="mt-2 text-red-600">Too many wrong codes. Try again in {{ waitSeconds }} s.</p>
-        <p v-else-if="errorMessage" class="mt-2 text-red-600">{{ errorMessage }}</p>
+        <p v-if="waitSeconds > 0" class="mt-2 text-red-400">Too many wrong codes. Try again in {{ waitSeconds }} s.</p>
+        <p v-else-if="errorMessage" class="mt-2 text-red-400">{{ errorMessage }}</p>
     </div>
 </template>
 

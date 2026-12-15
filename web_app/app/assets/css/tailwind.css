@@ -1,13 +1,18 @@
-@tailwind base;
+﻿@tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-/* body {
-    @apply bg-gray-900;
-}
-
-@layer components {
-    .btn {
-        @apply bg-orange-400 px-4 py-2 rounded font-semibold;
+/* Dark theme: warm charcoal (stone-900) so the orange/yellow accents stand out. */
+@layer base {
+    html {
+        color-scheme: dark;
     }
-} */
+
+    body {
+        @apply bg-stone-900 text-stone-100;
+    }
+
+    input {
+        @apply bg-stone-800 text-stone-100 placeholder-stone-500;
+    }
+}
