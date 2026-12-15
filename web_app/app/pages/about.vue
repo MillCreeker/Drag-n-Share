@@ -83,6 +83,15 @@
             <li>How large a file can be depends on the receiving device; phones manage less than desktops.</li>
         </ul>
 
+        <h2 class="mt-12 text-2xl font-bold text-orange-500">Background</h2>
+        <p class="mt-4 text-stone-300">
+            Drag-n-Share began as part of my 2024 master's thesis
+            (<a :href="thesisUrl" target="_blank" rel="noopener noreferrer"
+                class="text-orange-500 underline hover:text-yellow-500">doi.org/10.58023/1127</a>), which covers the
+            motivation and a comparison with other file-sharing tools. The comparison isn't exhaustive and the app has
+            changed since then.
+        </p>
+
         <h2 class="mt-12 text-2xl font-bold text-orange-500">Questions</h2>
         <dl class="mt-4 space-y-6 text-stone-300">
             <div>
@@ -109,6 +118,7 @@
 <script setup>
 const repoUrl = 'https://github.com/MillCreeker/Drag-n-Share';
 const kofiUrl = 'https://ko-fi.com/millcreeker/goal?g=0';
+const thesisUrl = 'https://doi.org/10.58023/1127';
 const title = 'About Drag-n-Share – free, encrypted file sharing between devices';
 const description = 'Drag-n-Share sends files between devices straight from the browser: no account, no app, no server storage, end-to-end encrypted and open source.';
 
