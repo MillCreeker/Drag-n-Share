@@ -1,37 +1,61 @@
+//! WebSocket relay for file transfers.
+//!
+//! Both browsers keep a WebSocket open to this service. Control messages are JSON text frames;
+//! file chunks are binary frames that are forwarded unchanged from the sender's socket to the
+//! receiver's socket. Transfer state lives in memory (no Redis polling), so chunks move as fast
+//! as the two connections allow. The sender keeps a window of chunks in flight and the receiver
+//! acknowledges each one, so slow receivers throttle the sender instead of filling memory.
+//!
+//! Binary chunk frame (sender → server → receiver):
+//! `[16 bytes transfer id (UUID)] [4 bytes chunk index, big-endian] [12 bytes IV] [ciphertext]`
+
 use axum::{
+    Extension, Router,
+    body::Bytes,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         Path, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
-    Extension, Router,
 };
-
-use tokio::net::TcpListener;
-
-use once_cell::sync::Lazy;
-use std::net::SocketAddr;
-use std::time::Duration;
-use tokio::sync::{mpsc, watch};
-use tokio::time;
-use tokio_stream::StreamExt;
-
 use dashmap::DashMap;
-use std::sync::Arc;
-
-use serde::{Deserialize, Serialize};
-
-
-use redis::aio::ConnectionManager;
-
 use env_logger::Env;
-use log::{error, info};
+use futures_util::{SinkExt, StreamExt};
+use log::{debug, info, warn};
+use redis::aio::ConnectionManager;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use uuid::Uuid;
 
-const MAX_CHUNK_SIZE: usize = 70_000;
+/// Plaintext bytes per chunk. Must match `CHUNK_SIZE` in the web app's transmittor.js.
+const CHUNK_SIZE: usize = 256 * 1024;
+/// Transfer id + chunk index + IV.
+const CHUNK_HEADER_SIZE: usize = 16 + 4 + 12;
+/// AES-GCM tag.
+const CHUNK_TAG_SIZE: usize = 16;
+const MAX_CHUNK_FRAME_SIZE: usize = CHUNK_HEADER_SIZE + CHUNK_SIZE + CHUNK_TAG_SIZE;
+/// Upper bound for a WebSocket message (chunks plus some slack for control messages).
+const MAX_MESSAGE_SIZE: usize = MAX_CHUNK_FRAME_SIZE + 1024;
+/// Messages queued for one socket. A full queue makes the forwarding side wait (backpressure).
+const OUTBOX_SIZE: usize = 64;
+/// Transfers a single connection may be part of at the same time (as sender or receiver).
+const MAX_TRANSFERS_PER_CONNECTION: usize = 16;
 
-static LISTENERS: Lazy<Arc<DashMap<String, ()>>> = Lazy::new(|| Arc::new(DashMap::new()));
+#[derive(Clone)]
+struct AppState {
+    rcm: ConnectionManager,
+    relay: Arc<Relay>,
+}
+
+#[derive(Clone)]
+struct AllowedOrigins(Arc<Vec<HeaderValue>>);
 
 #[tokio::main]
 async fn main() {
@@ -39,7 +63,7 @@ async fn main() {
 
     dotenvy::dotenv().ok();
 
-    let redis_connection_manager: ConnectionManager = utils::get_redis_connection_manager()
+    let rcm: ConnectionManager = utils::get_redis_connection_manager()
         .await
         .expect("Error connecting to Redis");
     info!("Connected to Redis");
@@ -50,10 +74,15 @@ async fn main() {
     let listener = TcpListener::bind("0.0.0.0:7879").await.unwrap();
     info!("Listening on: {}", listener.local_addr().unwrap());
 
+    let state = AppState {
+        rcm,
+        relay: Arc::new(Relay::default()),
+    };
+
     let app = Router::new()
         .route("/", get(|| async { StatusCode::OK }))
         .route("/session/{session_id}", get(ws_handler))
-        .with_state(redis_connection_manager)
+        .with_state(state)
         .layer(cors)
         .layer(Extension(AllowedOrigins(Arc::new(origins))))
         .layer(utils::client_ip_source().into_extension());
@@ -66,19 +95,8 @@ async fn main() {
     .expect("Error serving application");
 }
 
-#[derive(Deserialize)]
-struct Request {
-    jwt: String,
-    command: String,
-    data: String,
-}
-
-#[derive(Clone)]
-struct AllowedOrigins(Arc<Vec<HeaderValue>>);
-
 async fn ws_handler(
-    rcm: State<ConnectionManager>,
-    // client_ip: ClientIp,
+    State(state): State<AppState>,
     Extension(allowed): Extension<AllowedOrigins>,
     headers: HeaderMap,
     Path(session_id): Path<String>,
@@ -92,813 +110,631 @@ async fn ws_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    info!("Websocket connection opened");
-    ws.on_upgrade(|ws| ws_handler_inner(rcm, session_id, ws))
+    ws.max_message_size(MAX_MESSAGE_SIZE)
+        .max_frame_size(MAX_MESSAGE_SIZE)
+        .on_upgrade(move |socket| handle_socket(state, session_id, socket))
 }
 
-async fn ws_handler_inner(
-    rcm: State<ConnectionManager>,
-    // client_ip: ClientIp,
+async fn handle_socket(state: AppState, session_id: String, socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<Message>(OUTBOX_SIZE);
+    let conn_id = state.relay.next_conn_id();
+    debug!("WebSocket {} opened", conn_id);
+
+    // A separate writer task always drains the outbox, so forwarding into another socket's
+    // outbox can never deadlock with that socket forwarding into ours.
+    let writer = tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+
+    let mut conn = Connection {
+        id: conn_id,
+        session_id,
+        user_id: None,
+        tx,
+    };
+
+    while let Some(message) = stream.next().await {
+        let result = match message {
+            Ok(Message::Text(text)) => handle_control(&state, &mut conn, text.as_str()).await,
+            Ok(Message::Binary(data)) => handle_chunk(&state.relay, &conn, data).await,
+            Ok(Message::Close(_)) => break,
+            Ok(_) => Ok(()),
+            Err(e) => {
+                debug!("WebSocket {} read error: {}", conn_id, e);
+                break;
+            }
+        };
+
+        if let Err(e) = result {
+            warn!("WebSocket {}: {}", conn_id, e);
+            conn.send_json("error", None, json!({ "message": e })).await;
+        }
+    }
+
+    state.relay.disconnect(conn_id).await;
+    drop(conn);
+    let _ = writer.await;
+    debug!("WebSocket {} closed", conn_id);
+}
+
+struct Connection {
+    id: u64,
     session_id: String,
-    mut socket: WebSocket,
-) {
-    let (tx, mut rx) = mpsc::channel::<String>(1024);
-    let (shutdown_tx, shutdown_rx) = watch::channel(());
-    // Use tokio::select! to handle reading from the WebSocket and sending messages concurrently
-
-    let tx_clone = tx.clone();
-    let shutdown_rx_clone = shutdown_rx.clone();
-    loop {
-        tokio::select! {
-            // Handle receiving from the WebSocket
-            message = socket.next() => {
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        // info!("Received message from client: {}", text);
-
-                        handle_incomming_message(
-                            tx_clone.clone(),
-                            shutdown_rx_clone.clone(),
-                            rcm.clone(),
-                            &session_id,
-                            &text,
-                        ).await;
-                    }
-                    Some(Ok(_)) => {} // Handle other message types if needed
-                    Some(Err(e)) => {
-                        error!("Error reading from socket: {}", e);
-                        break;
-                    }
-                    None => {
-                        error!("Client disconnected");
-                        break;
-                    }
-                }
-            }
-
-            // Handle sending messages from the channel to the WebSocket
-            Some(message) = rx.recv() => {
-                if socket.send(Message::Text(message.into())).await.is_err() {
-                    error!("Client disconnected");
-                    break;
-                }
-            }
-        }
-    }
-
-    shutdown_tx.send(()).unwrap();
-    info!("Websocket connection closed");
+    user_id: Option<String>,
+    tx: mpsc::Sender<Message>,
 }
 
-async fn handle_incomming_message(
-    tx: mpsc::Sender<String>,
-    shutdown_rx: watch::Receiver<()>,
-    rcm: State<ConnectionManager>,
-    session_id: &String,
-    message: &str,
-) {
-    match serde_json::from_str::<Request>(message) {
-        Ok(request) => {
-            let user_id: Option<String> = match utils::decode_jwt(&request.jwt) {
-                Ok(claims) => {
-                    if claims.aud != session_id.as_str() {
-                        error!("Invalid session ID");
-                        None
-                    } else {
-                        Some(claims.sub)
-                    }
-                }
-                Err(_) => {
-                    error!("Failed to decode JWT: {}", request.jwt);
-                    None
-                }
-            };
-
-            // handle commands
-            let response = if user_id.is_none() {
-                Err((
-                    StatusCode::BAD_REQUEST,
-                    "No user ID found in JWT.".to_string(),
-                ))
-            } else if request.command == "register" {
-                start_listeners(
-                    tx,
-                    shutdown_rx,
-                    rcm.clone(),
-                    &session_id,
-                    &user_id.unwrap_or("".to_string()),
-                )
-                .await
-            } else if request.command == "request-file" {
-                request_file(
-                    rcm.clone(),
-                    session_id,
-                    &user_id.unwrap_or("".to_string()),
-                    &request.data,
-                )
-                .await
-            } else if request.command == "acknowledge-file-request" {
-                acknowledge_file_request(rcm.clone(), &request.data).await
-            } else if request.command == "ready-for-file-transfer" {
-                ready_for_file_transfer(
-                    rcm.clone(),
-                    &user_id.unwrap_or("".to_string()),
-                    &request.data,
-                )
-                .await
-            } else if request.command == "add-chunk" {
-                add_chunk(
-                    rcm.clone(),
-                    &user_id.unwrap_or("".to_string()),
-                    &request.data,
-                )
-                .await
-            } else if request.command == "received-chunk" {
-                received_chunk(
-                    rcm.clone(),
-                    &user_id.unwrap_or("".to_string()),
-                    &request.data,
-                )
-                .await
-            } else {
-                Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("Unknown command: {}", request.command),
-                ))
-            };
-
-            if let Err((status, message)) = response {
-                error!("{} - {}", status.as_u16(), message);
-            }
-        }
-        Err(e) => error!("Failed to deserialize incoming message: {}", e),
+impl Connection {
+    async fn send_json(&self, command: &str, transfer_id: Option<&str>, data: Value) {
+        send_json(&self.tx, command, transfer_id, data).await;
     }
 }
-
-trait WsMsgData {}
 
 #[derive(Serialize)]
-struct WsMessage<T: WsMsgData> {
-    request_id: String,
+struct OutMessage<'a> {
+    command: &'a str,
+    transfer_id: Option<&'a str>,
+    data: Value,
+}
+
+async fn send_json(
+    tx: &mpsc::Sender<Message>,
+    command: &str,
+    transfer_id: Option<&str>,
+    data: Value,
+) {
+    let text = serde_json::to_string(&OutMessage {
+        command,
+        transfer_id,
+        data,
+    })
+    .expect("serializable message");
+    let _ = tx.send(Message::Text(text.into())).await;
+}
+
+#[derive(Deserialize)]
+struct Request {
+    jwt: String,
     command: String,
-    data: T,
-}
-
-#[derive(Serialize)]
-struct WsMsgAcknowledgeFileRequest {
-    public_key: String,
-    filename: String,
-}
-impl WsMsgData for WsMsgAcknowledgeFileRequest {}
-
-#[derive(Serialize)]
-struct WsMsgPrepareForFileTransfer {
-    public_key: String,
-    filename: String,
-    amount_of_chunks: u32,
-}
-impl WsMsgData for WsMsgPrepareForFileTransfer {}
-
-#[derive(Serialize)]
-struct WsMsgSendNextChunk {
-    chunk_nr: u32,
-}
-impl WsMsgData for WsMsgSendNextChunk {}
-
-#[derive(Serialize)]
-struct WsMsgAddChunk {
-    is_last_chunk: bool,
-    chunk_nr: u32,
-    chunk: String,
-    iv: String,
-}
-impl WsMsgData for WsMsgAddChunk {}
-
-async fn start_listeners(
-    tx: mpsc::Sender<String>,
-    mut shutdown_rx: watch::Receiver<()>,
-    rcm: State<ConnectionManager>,
-    session_id: &String,
-    user_id: &String,
-) -> Result<(), (StatusCode, String)> {
-    info!("Start listening.");
-    if LISTENERS.insert(user_id.clone(), ()).is_none() {
-        let session_id = session_id.clone();
-        let user_id = user_id.clone();
-
-        let mut interval = time::interval(Duration::from_millis(100));
-        // let mut interval = time::interval(Duration::from_secs(5));
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                        _ = interval.tick() => {
-                        // acknowledge-file-request \\
-                        match msg_acknowledge_file_request(tx.clone(), rcm.clone(), &session_id, &user_id)
-                            .await
-                        {
-                            Ok(_) => (),
-                            Err(e) => {
-                                error!("Message acknowledge-file-request failed: {}", e);
-                                continue;
-                            }
-                        }
-
-                        // prepare-for-file-transfer \\
-                        match msg_prepare_for_file_request(tx.clone(), rcm.clone(), &user_id)
-                            .await
-                        {
-                            Ok(_) => (),
-                            Err(e) => {
-                                error!("Message prepare-for-file-transfer failed: {}", e);
-                                continue;
-                            }
-                        }
-
-                        // send-next-chunk \\
-                        match msg_send_next_chunk(tx.clone(), rcm.clone(), &user_id).await {
-                            Ok(_) => (),
-                            Err(e) => {
-                                error!("Message send-next-chunk failed: {}", e);
-                                continue;
-                            }
-                        }
-
-                        // add-chunk \\
-                        match msg_add_chunk(tx.clone(), rcm.clone(), &user_id).await {
-                            Ok(_) => (),
-                            Err(e) => {
-                                error!("Message add-chunk failed: {}", e);
-                                continue;
-                            }
-                        }
-                    }
-                    _ = shutdown_rx.changed() => {
-                        info!("Listener shutdown signal received.");
-                        LISTENERS.remove(&user_id);
-                        break;
-                    }
-                }
-            }
-
-            info!("Listener terminated.");
-        });
-    } else {
-        return Err((
-            StatusCode::CONFLICT,
-            "Listener already running.".to_string(),
-        ));
-    }
-
-    Ok(())
+    #[serde(default)]
+    data: Value,
 }
 
 #[derive(Deserialize)]
 struct ReqRequestFile {
-    public_key: String,
     filename: String,
-}
-
-async fn request_file(
-    rcm: State<ConnectionManager>,
-    session_id: &String,
-    user_id: &String,
-    data: &String,
-) -> Result<(), (StatusCode, String)> {
-    info!("request_file");
-    let data = utils::deserialize_data::<ReqRequestFile>(&data)?;
-
-    let key = format!("files:{}", &session_id);
-    if !utils::redis_handler::sismember(rcm.clone(), &key, &data.filename).await? {
-        return Err((StatusCode::NOT_FOUND, "File not found.".to_string()));
-    }
-
-    let key = format!("files:{}:{}", &session_id, &data.filename);
-    if &utils::redis_handler::hget(rcm.clone(), &key, "owner.id").await? == user_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "You cannot request your own file.".to_string(),
-        ));
-    }
-
-    let key = format!("file.reqs.receiver:{}", &user_id);
-    let request_ids = match utils::redis_handler::smembers(rcm.clone(), &key).await {
-        Ok(request_ids) => request_ids,
-        Err(_) => Vec::new(),
-    };
-
-    if request_ids.len() > 0 {
-        return Err((
-            StatusCode::CONFLICT,
-            "You have already requested this file.".to_string(),
-        ));
-    }
-
-    let key = format!("file.reqs:{}", &session_id);
-    utils::redis_handler::sadd(rcm.clone(), &key, &data.filename, None).await?;
-
-    let key = format!("file.reqs:{}:{}", &session_id, &data.filename);
-    utils::redis_handler::sadd(rcm.clone(), &key, &user_id, None).await?;
-
-    let key = format!("file.req:{}:{}:{}", &session_id, &data.filename, &user_id);
-    utils::redis_handler::set(rcm.clone(), &key, &data.public_key, None).await?;
-
-    utils::prolong_session(rcm, &session_id).await;
-
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct ReqAcknowledgeFileRequest {
-    request_id: String,
     public_key: String,
-    amount_of_chunks: u32,
-    filename: String,
-}
-
-async fn acknowledge_file_request(
-    rcm: State<ConnectionManager>,
-    data: &String,
-) -> Result<(), (StatusCode, String)> {
-    info!("acknowledge_file_request");
-
-    let data = utils::deserialize_data::<ReqAcknowledgeFileRequest>(&data)?;
-
-    let items = [
-        ("filename", data.filename.as_str()),
-        ("public.key", data.public_key.as_str()),
-        ("amount.of.chunks", &data.amount_of_chunks.to_string()),
-    ];
-
-    let key = format!("file.req.prep:{}", &data.request_id);
-    utils::redis_handler::hset_multiple(rcm.clone(), &key, &items, None).await?;
-
-    Ok(())
 }
 
 #[derive(Deserialize)]
-struct ReqReadyForFileRequest {
-    request_id: String,
-}
-
-async fn ready_for_file_transfer(
-    rcm: State<ConnectionManager>,
-    user_id: &String,
-    data: &String,
-) -> Result<(), (StatusCode, String)> {
-    info!("ready_for_file_transfer");
-
-    let data = utils::deserialize_data::<ReqReadyForFileRequest>(&data)?;
-
-    utils::check_user_is_in_file_request(rcm.clone(), &data.request_id, user_id).await?;
-
-    let key = format!("chunk.curr:{}", &data.request_id);
-    utils::redis_handler::set(rcm, &key, "1", None).await?;
-
-    Ok(())
+struct ReqAccept {
+    transfer_id: String,
+    public_key: String,
+    size: u64,
+    chunks: u32,
 }
 
 #[derive(Deserialize)]
-struct ReqAddChunk {
-    request_id: String,
-    is_last_chunk: bool,
-    chunk_nr: u32,
-    chunk: String,
-    iv: String,
-}
-
-async fn add_chunk(
-    rcm: State<ConnectionManager>,
-    user_id: &String,
-    data: &String,
-) -> Result<(), (StatusCode, String)> {
-    info!("add_chunk");
-
-    let data = utils::deserialize_data::<ReqAddChunk>(&data)?;
-
-    utils::check_user_is_in_file_request(rcm.clone(), &data.request_id, user_id).await?;
-
-    if data.chunk.len() > MAX_CHUNK_SIZE {
-        error!("chunk size: {}", data.chunk.len());
-        return Err((StatusCode::BAD_REQUEST, "Chunk too big.".to_string()));
-    }
-
-    let key = format!("chunk.req:{}", &data.request_id);
-    let requested_chunk_nr = utils::redis_handler::get(rcm.clone(), &key).await?;
-
-    if data.chunk_nr != requested_chunk_nr.parse().unwrap_or(0) {
-        return Err((StatusCode::BAD_REQUEST, "Wrong chunk number.".to_string()));
-    }
-
-    let key = format!("chunk:{}", &data.request_id);
-    let chunk_data = format!("{}@{}@{}", &data.chunk_nr, &data.iv, &data.chunk);
-    utils::redis_handler::set(rcm.clone(), &key, &chunk_data, None).await?;
-
-    if data.is_last_chunk {
-        let key = format!("chunk.is.last:{}", &data.request_id);
-        utils::redis_handler::set(rcm.clone(), &key, "true", None).await?;
-    }
-
-    Ok(())
+struct ReqTransfer {
+    transfer_id: String,
 }
 
 #[derive(Deserialize)]
-struct ReqReceivedChunk {
-    request_id: String,
-    chunk_nr: u32,
+struct ReqAck {
+    transfer_id: String,
+    index: u32,
 }
 
-async fn received_chunk(
-    rcm: State<ConnectionManager>,
-    user_id: &String,
-    data: &String,
-) -> Result<(), (StatusCode, String)> {
-    info!("received_chunk");
-
-    let data = utils::deserialize_data::<ReqReceivedChunk>(&data)?;
-
-    utils::check_user_is_in_file_request(rcm.clone(), &data.request_id, user_id).await?;
-
-    let key = format!("chunk.sent:{}", &data.request_id);
-    let send_chunk_nr = match utils::redis_handler::get(rcm.clone(), &key).await {
-        Ok(chunk_nr) => chunk_nr.parse().unwrap_or(0),
-        Err(_) => return Err((StatusCode::NOT_FOUND, "Chunk not found.".to_string())),
-    };
-
-    if data.chunk_nr != send_chunk_nr {
-        return Err((StatusCode::CONFLICT, "Chunk number mismatch.".to_string()));
-    }
-
-    let key = format!("chunk.is.last:{}", &data.request_id);
-    let was_last_chunk = match utils::redis_handler::get(rcm.clone(), &key).await {
-        Ok(is_last_chunk) => is_last_chunk == "true",
-        Err(_) => false,
-    };
-
-    if was_last_chunk {
-        utils::redis_handler::del(rcm.clone(), &key).await?;
-
-        let key = format!("chunk.curr:{}", &data.request_id);
-        utils::redis_handler::del(rcm.clone(), &key).await?;
-
-        let key = format!("file.req.users:{}", &data.request_id);
-        let users = match utils::redis_handler::smembers(rcm.clone(), &key).await {
-            Ok(users) => users,
-            Err(_) => Vec::new(),
-        };
-        utils::redis_handler::del(rcm.clone(), &key).await?;
-
-        for user_id in users {
-            let key = format!("file.reqs.sender:{}", &user_id);
-            match utils::redis_handler::del(rcm.clone(), &key).await {
-                Ok(_) => (),
-                Err(_) => {
-                    error!("Failed to delete file.reqs.sender:user.id");
-                }
-            };
-
-            let key = format!("file.reqs.receiver:{}", &user_id);
-            match utils::redis_handler::del(rcm.clone(), &key).await {
-                Ok(_) => (),
-                Err(_) => {
-                    error!("Failed to delete file.reqs.receiver:user.id");
-                }
-            };
-        }
-    } else {
-        let key = format!("chunk.curr:{}", &data.request_id);
-        utils::redis_handler::incr(rcm.clone(), &key, None).await?;
-    }
-
-    let key = format!("chunk.sent:{}", &data.request_id);
-    utils::redis_handler::del(rcm.clone(), &key).await?;
-
-    let key = format!("chunk:{}", &data.request_id);
-    utils::redis_handler::del(rcm.clone(), &key).await?;
-
-    let key = format!("chunk.req:{}", &data.request_id);
-    utils::redis_handler::del(rcm.clone(), &key).await?;
-
-    Ok(())
+#[derive(Deserialize)]
+struct ReqCancel {
+    transfer_id: String,
+    #[serde(default)]
+    reason: String,
 }
 
-async fn msg_acknowledge_file_request(
-    tx: mpsc::Sender<String>,
-    rcm: State<ConnectionManager>,
-    session_id: &String,
-    user_id: &String,
-) -> Result<(), String> {
-    let user_files = match utils::get_user_files(rcm.clone(), &session_id, &user_id).await {
-        Ok(files) => files,
-        Err(_) => Vec::new(),
-    };
-    if user_files.is_empty() {
+fn parse<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, String> {
+    serde_json::from_value(data).map_err(|e| format!("Wrong data format: {}", e))
+}
+
+async fn handle_control(state: &AppState, conn: &mut Connection, text: &str) -> Result<(), String> {
+    let request: Request =
+        serde_json::from_str(text).map_err(|e| format!("Invalid message: {}", e))?;
+
+    let claims = utils::decode_jwt(&request.jwt).map_err(|_| "Invalid JWT.".to_string())?;
+    if claims.aud != conn.session_id {
+        return Err("JWT belongs to another session.".to_string());
+    }
+
+    if request.command == "register" {
+        conn.user_id = Some(claims.sub.clone());
+        state.relay.register(
+            conn.id,
+            ConnInfo {
+                session_id: conn.session_id.clone(),
+                user_id: claims.sub,
+                tx: conn.tx.clone(),
+            },
+        );
+        conn.send_json("registered", None, json!({})).await;
         return Ok(());
     }
 
-    for file in user_files {
-        let key = format!("file.reqs:{}", &session_id);
-        match utils::redis_handler::sismember(rcm.clone(), &key, &file).await {
-            Ok(_) => (),
-            Err(_) => continue,
-        };
+    let user_id = match &conn.user_id {
+        Some(user_id) if *user_id == claims.sub => user_id.clone(),
+        Some(_) => return Err("JWT belongs to another user.".to_string()),
+        None => return Err("Not registered.".to_string()),
+    };
 
-        match utils::redis_handler::srem(rcm.clone(), &key, &file).await {
-            Ok(_) => (),
-            Err(_) => {
-                error!("Failed to delete file.reqs:session.id");
-            }
+    let relay = &state.relay;
+    match request.command.as_str() {
+        "request-file" => {
+            let data: ReqRequestFile = parse(request.data)?;
+            request_file(state, conn, &user_id, data).await
         }
-
-        let key = format!("file.reqs:{}:{}", &session_id, &file);
-        let user_ids = match utils::redis_handler::smembers(rcm.clone(), &key).await {
-            Ok(user_ids) => user_ids,
-            Err(_) => continue,
-        };
-
-        for rec_user_id in user_ids {
-            let key = format!("file.req:{}:{}:{}", &session_id, &file, &rec_user_id);
-            let public_key = match utils::redis_handler::get(rcm.clone(), &key).await {
-                Ok(public_key) => public_key,
-                Err(_) => continue,
-            };
-
-            match utils::redis_handler::del(rcm.clone(), &key).await {
-                Ok(_) => (),
-                Err(_) => {
-                    error!("Failed to delete file.req:session.id:filename:user.id");
-                }
-            };
-
-            let key = format!("file.reqs:{}:{}", &session_id, &file);
-            match utils::redis_handler::srem(rcm.clone(), &key, &rec_user_id).await {
-                Ok(_) => (),
-                Err(_) => {
-                    error!("Failed to delete file.reqs:session.id:filename");
-                }
+        "accept" => {
+            let data: ReqAccept = parse(request.data)?;
+            let max_chunks = data.size.div_ceil(CHUNK_SIZE as u64).max(1);
+            if data.chunks as u64 != max_chunks {
+                return Err("Chunk count doesn't match the file size.".to_string());
             }
-
-            let request_id = utils::get_uuid();
-
-            let key = format!("file.req.users:{}", &request_id);
-            match utils::redis_handler::sadd(rcm.clone(), &key, &rec_user_id, None).await {
-                Ok(_) => (),
-                Err(_) => {
-                    error!("Failed to add file.req.users:request.id");
-                    continue;
-                }
-            }
-            match utils::redis_handler::sadd(rcm.clone(), &key, &user_id, None).await {
-                Ok(_) => (),
-                Err(_) => {
-                    error!("Failed to add file.req.users:request.id");
-                    continue;
-                }
-            }
-
-            let key = format!("file.reqs.receiver:{}", &rec_user_id);
-            match utils::redis_handler::sadd(rcm.clone(), &key, &request_id, None).await {
-                Ok(_) => (),
-                Err(_) => {
-                    error!("Failed to add file.reqs.receiver:user.id");
-                    continue;
-                }
-            }
-            let key = format!("file.reqs.sender:{}", &user_id);
-            match utils::redis_handler::sadd(rcm.clone(), &key, &request_id, None).await {
-                Ok(_) => (),
-                Err(_) => {
-                    error!("Failed to add file.reqs.sender:user.id");
-                    continue;
-                }
-            }
-
-            let message = WsMessage {
-                request_id,
-                command: "acknowledge-file-request".to_string(),
-                data: WsMsgAcknowledgeFileRequest {
-                    public_key: public_key.clone(),
-                    filename: file.clone(),
-                },
-            };
-
-            let message_str = serde_json::to_string(&message).unwrap();
-            if tx.send(message_str).await.is_err() {
-                return Err("Receiver dropped".to_string());
-            }
+            let receiver = relay.accept(conn.id, &data.transfer_id, data.chunks)?;
+            send_json(
+                &receiver,
+                "file-accepted",
+                Some(&data.transfer_id),
+                json!({
+                    "public_key": data.public_key,
+                    "size": data.size,
+                    "chunks": data.chunks,
+                    "chunk_size": CHUNK_SIZE,
+                }),
+            )
+            .await;
+            Ok(())
         }
+        "ack" => {
+            let data: ReqAck = parse(request.data)?;
+            let sender = relay.peer_of(conn.id, &data.transfer_id, Role::Receiver)?;
+            send_json(
+                &sender,
+                "ack",
+                Some(&data.transfer_id),
+                json!({ "index": data.index }),
+            )
+            .await;
+            Ok(())
+        }
+        "complete" => {
+            let data: ReqTransfer = parse(request.data)?;
+            let sender = relay.peer_of(conn.id, &data.transfer_id, Role::Receiver)?;
+            relay.remove(&data.transfer_id);
+            send_json(&sender, "complete", Some(&data.transfer_id), json!({})).await;
+            Ok(())
+        }
+        "cancel" => {
+            let data: ReqCancel = parse(request.data)?;
+            let peer = relay.peer_of(conn.id, &data.transfer_id, Role::Either)?;
+            relay.remove(&data.transfer_id);
+            let reason = if data.reason.is_empty() {
+                "The transfer was cancelled.".to_string()
+            } else {
+                data.reason.chars().take(200).collect()
+            };
+            send_json(
+                &peer,
+                "transfer-failed",
+                Some(&data.transfer_id),
+                json!({ "reason": reason }),
+            )
+            .await;
+            Ok(())
+        }
+        other => Err(format!("Unknown command: {}", other)),
     }
-
-    Ok(())
 }
 
-async fn msg_prepare_for_file_request(
-    tx: mpsc::Sender<String>,
-    rcm: State<ConnectionManager>,
-    user_id: &String,
+async fn request_file(
+    state: &AppState,
+    conn: &Connection,
+    user_id: &str,
+    data: ReqRequestFile,
 ) -> Result<(), String> {
-    let key = format!("file.reqs.receiver:{}", &user_id);
-    let request_ids = utils::redis_handler::smembers(rcm.clone(), &key)
+    let fail = |reason: &str| {
+        json!({ "filename": data.filename, "reason": reason })
+    };
+    let session_id = &conn.session_id;
+    let rcm = State(state.rcm.clone());
+
+    let files_key = format!("files:{}", session_id);
+    let exists = utils::redis_handler::sismember(rcm.clone(), &files_key, &data.filename)
         .await
-        .unwrap_or(Vec::new());
-
-    for request_id in request_ids {
-        let key = format!("file.req.prep:{}", &request_id);
-        let req_data = match utils::redis_handler::hgetall(rcm.clone(), &key).await {
-            Ok(data) => data,
-            Err(_) => {
-                error!(
-                    "Failed to get file request data for request ID: {}",
-                    &request_id
-                );
-                continue;
-            }
-        };
-
-        if req_data.len() < 6 {
-            continue;
-        }
-
-        match utils::redis_handler::del(rcm.clone(), &key).await {
-            Ok(_) => (),
-            Err(_) => {
-                error!(
-                    "Failed to delete file.req.prep:request_id for request ID: {}",
-                    &request_id
-                );
-            }
-        };
-
-        let filename = utils::get_hash_value(&req_data, "filename");
-        if filename.is_none() {
-            continue;
-        }
-        let filename = filename.unwrap();
-
-        let public_key = utils::get_hash_value(&req_data, "public.key");
-        if public_key.is_none() {
-            continue;
-        }
-        let public_key = public_key.unwrap();
-
-        let amount_of_chunks = utils::get_hash_value(&req_data, "amount.of.chunks");
-        if amount_of_chunks.is_none() {
-            continue;
-        }
-        let amount_of_chunks = amount_of_chunks.unwrap();
-
-        let message = WsMessage {
-            request_id: request_id.clone(),
-            command: "prepare-for-file-transfer".to_string(),
-            data: WsMsgPrepareForFileTransfer {
-                public_key: public_key.clone(),
-                filename: filename.clone(),
-                amount_of_chunks: amount_of_chunks.parse().unwrap_or(0),
-            },
-        };
-
-        let message_str = serde_json::to_string(&message).unwrap();
-        if tx.send(message_str).await.is_err() {
-            return Err("Receiver dropped".to_string());
-        }
+        .unwrap_or(false);
+    if !exists {
+        conn.send_json("transfer-failed", None, fail("File not found."))
+            .await;
+        return Ok(());
     }
 
+    let file_key = format!("files:{}:{}", session_id, data.filename);
+    let owner_id = utils::redis_handler::hget(rcm.clone(), &file_key, "owner.id")
+        .await
+        .unwrap_or_default();
+    if owner_id == user_id {
+        conn.send_json(
+            "transfer-failed",
+            None,
+            fail("You cannot download your own file."),
+        )
+        .await;
+        return Ok(());
+    }
+
+    let transfer_id = Uuid::new_v4().to_string();
+    let sender = match state.relay.start(
+        &transfer_id,
+        session_id,
+        &owner_id,
+        conn.id,
+    ) {
+        Ok(sender) => sender,
+        Err(reason) => {
+            conn.send_json("transfer-failed", None, fail(&reason)).await;
+            return Ok(());
+        }
+    };
+
+    utils::prolong_session(rcm, session_id).await;
+
+    conn.send_json(
+        "transfer-started",
+        Some(&transfer_id),
+        json!({ "filename": data.filename }),
+    )
+    .await;
+    send_json(
+        &sender,
+        "file-requested",
+        Some(&transfer_id),
+        json!({ "filename": data.filename, "public_key": data.public_key }),
+    )
+    .await;
     Ok(())
 }
 
-async fn msg_send_next_chunk(
-    tx: mpsc::Sender<String>,
-    rcm: State<ConnectionManager>,
-    user_id: &String,
-) -> Result<(), String> {
-    let key = format!("file.reqs.sender:{}", &user_id);
-    let request_ids = match utils::redis_handler::smembers(rcm.clone(), &key).await {
-        Ok(request_ids) => request_ids,
-        Err(_) => Vec::new(),
-    };
-
-    for request_id in request_ids {
-        let key = format!("chunk.curr:{}", &request_id);
-        let chunk_nr = match utils::redis_handler::get(rcm.clone(), &key).await {
-            Ok(chunk) => chunk,
-            Err(_) => continue,
-        };
-
-        let key = format!("chunk.req:{}", &request_id);
-        let requested_chunk_nr = match utils::redis_handler::get(rcm.clone(), &key).await {
-            Ok(chunk_nr) => chunk_nr,
-            Err(_) => "".to_string(),
-        };
-        if !requested_chunk_nr.is_empty() {
-            continue;
-        }
-
-        match utils::redis_handler::set(rcm.clone(), &key, &chunk_nr, None).await {
-            Ok(_) => (),
-            Err(_) => {
-                error!("Failed to set chunk.req:request.id");
-                continue;
-            }
-        };
-
-        let message = WsMessage {
-            request_id: request_id.clone(),
-            command: "send-next-chunk".to_string(),
-            data: WsMsgSendNextChunk {
-                chunk_nr: chunk_nr.parse().unwrap_or(0),
-            },
-        };
-
-        let message_str = serde_json::to_string(&message).unwrap();
-        if tx.send(message_str).await.is_err() {
-            return Err("Receiver dropped".to_string());
-        }
+async fn handle_chunk(relay: &Relay, conn: &Connection, data: Bytes) -> Result<(), String> {
+    if conn.user_id.is_none() {
+        return Err("Not registered.".to_string());
     }
-
-    Ok(())
+    let (transfer_id, index) = parse_chunk_header(&data)?;
+    let receiver = relay.chunk_target(conn.id, &transfer_id, index)?;
+    // Waits if the receiver's outbox is full; the sender's window keeps that rare.
+    receiver
+        .send(Message::Binary(data))
+        .await
+        .map_err(|_| "Receiver disconnected.".to_string())
 }
 
-async fn msg_add_chunk(
-    tx: mpsc::Sender<String>,
-    rcm: State<ConnectionManager>,
-    user_id: &String,
-) -> Result<(), String> {
-    let key = format!("file.reqs.receiver:{}", &user_id);
-    let request_ids = match utils::redis_handler::smembers(rcm.clone(), &key).await {
-        Ok(request_ids) => request_ids,
-        Err(_) => Vec::new(),
-    };
+/// Reads transfer id and chunk index from a binary chunk frame and checks its size.
+fn parse_chunk_header(data: &[u8]) -> Result<(String, u32), String> {
+    if data.len() < CHUNK_HEADER_SIZE + CHUNK_TAG_SIZE {
+        return Err("Chunk too small.".to_string());
+    }
+    if data.len() > MAX_CHUNK_FRAME_SIZE {
+        return Err("Chunk too big.".to_string());
+    }
+    let transfer_id = Uuid::from_slice(&data[..16])
+        .map_err(|_| "Invalid transfer id.".to_string())?
+        .to_string();
+    let index = u32::from_be_bytes(data[16..20].try_into().unwrap());
+    Ok((transfer_id, index))
+}
 
-    for request_id in request_ids {
-        let key = format!("chunk.sent:{}", &request_id);
-        let sent_chunk_nr = match utils::redis_handler::get(rcm.clone(), &key).await {
-            Ok(chunk_nr) => chunk_nr,
-            Err(_) => "".to_string(),
-        };
-        if !sent_chunk_nr.is_empty() {
-            continue;
-        }
+// ---------------------------------------------------------------------------------------------
+// In-memory relay state
+// ---------------------------------------------------------------------------------------------
 
-        let key = format!("chunk:{}", &request_id);
-        let chunk_data = match utils::redis_handler::get(rcm.clone(), &key).await {
-            Ok(chunk_data) => chunk_data,
-            Err(_) => continue,
-        };
+struct ConnInfo {
+    session_id: String,
+    user_id: String,
+    tx: mpsc::Sender<Message>,
+}
 
-        if chunk_data.is_empty() {
-            continue;
-        }
+struct Transfer {
+    session_id: String,
+    sender: u64,
+    receiver: u64,
+    /// Number of chunks, known once the sender accepted.
+    chunks: Option<u32>,
+}
 
-        let chunk_split = chunk_data.split('@').collect::<Vec<&str>>();
-        if chunk_split.len() != 3 {
-            error!("Invalid chunk data: {}", &chunk_data);
-            continue;
-        }
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Receiver,
+    Either,
+}
 
-        let chunk_nr = chunk_split[0].parse().unwrap_or(0);
-        let iv = chunk_split[1].to_string();
-        let chunk = chunk_split[2].to_string();
+#[derive(Default)]
+struct Relay {
+    next_id: AtomicU64,
+    conns: DashMap<u64, ConnInfo>,
+    transfers: DashMap<String, Transfer>,
+}
 
-        let key = format!("chunk.curr:{}", &request_id);
-        let curr_chunk_nr = match utils::redis_handler::get(rcm.clone(), &key).await {
-            Ok(curr_chunk_nr) => curr_chunk_nr,
-            Err(_) => continue,
-        };
-        if chunk_nr != curr_chunk_nr.parse().unwrap_or(0) {
-            continue;
-        }
-
-        let key = format!("chunk.sent:{}", &request_id);
-        match utils::redis_handler::set(rcm.clone(), &key, &chunk_nr.to_string(), None).await {
-            Ok(_) => (),
-            Err(_) => {
-                error!("Failed to set chunk.sent:request.id");
-                continue;
-            }
-        };
-
-        let key = format!("chunk.is.last:{}", &request_id);
-        let is_last_chunk = match utils::redis_handler::get(rcm.clone(), &key).await {
-            Ok(is_last_chunk) => is_last_chunk.parse().unwrap_or(false),
-            Err(_) => false,
-        };
-
-        let message = WsMessage {
-            request_id: request_id.clone(),
-            command: "add-chunk".to_string(),
-            data: WsMsgAddChunk {
-                is_last_chunk,
-                chunk_nr,
-                chunk,
-                iv,
-            },
-        };
-
-        let message_str = serde_json::to_string(&message).unwrap();
-        if tx.send(message_str).await.is_err() {
-            return Err("Receiver dropped".to_string());
-        }
+impl Relay {
+    fn next_conn_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    Ok(())
+    fn register(&self, conn_id: u64, info: ConnInfo) {
+        self.conns.insert(conn_id, info);
+    }
+
+    fn tx_of(&self, conn_id: u64) -> Result<mpsc::Sender<Message>, String> {
+        self.conns
+            .get(&conn_id)
+            .map(|c| c.tx.clone())
+            .ok_or_else(|| "The other device disconnected.".to_string())
+    }
+
+    fn transfers_of(&self, conn_id: u64) -> usize {
+        self.transfers
+            .iter()
+            .filter(|t| t.sender == conn_id || t.receiver == conn_id)
+            .count()
+    }
+
+    /// Creates a transfer from the file owner's newest connection in the session to `receiver`.
+    /// Returns the sender's outbox.
+    fn start(
+        &self,
+        transfer_id: &str,
+        session_id: &str,
+        owner_id: &str,
+        receiver: u64,
+    ) -> Result<mpsc::Sender<Message>, String> {
+        if self.transfers_of(receiver) >= MAX_TRANSFERS_PER_CONNECTION {
+            return Err("Too many downloads at once. Wait for one to finish.".to_string());
+        }
+        let sender = self
+            .conns
+            .iter()
+            .filter(|c| c.session_id == session_id && c.user_id == owner_id)
+            .map(|c| *c.key())
+            .max()
+            .ok_or_else(|| "The device that shared this file is offline.".to_string())?;
+        if self.transfers_of(sender) >= MAX_TRANSFERS_PER_CONNECTION {
+            return Err("The sending device is busy. Try again in a moment.".to_string());
+        }
+        let tx = self.tx_of(sender)?;
+        self.transfers.insert(
+            transfer_id.to_string(),
+            Transfer {
+                session_id: session_id.to_string(),
+                sender,
+                receiver,
+                chunks: None,
+            },
+        );
+        Ok(tx)
+    }
+
+    /// Marks a transfer as accepted by its sender. Returns the receiver's outbox.
+    fn accept(
+        &self,
+        conn_id: u64,
+        transfer_id: &str,
+        chunks: u32,
+    ) -> Result<mpsc::Sender<Message>, String> {
+        let receiver = {
+            let mut transfer = self
+                .transfers
+                .get_mut(transfer_id)
+                .ok_or_else(|| "Unknown transfer.".to_string())?;
+            if transfer.sender != conn_id {
+                return Err("Not the sender of this transfer.".to_string());
+            }
+            if transfer.chunks.is_some() {
+                return Err("Transfer already accepted.".to_string());
+            }
+            transfer.chunks = Some(chunks);
+            transfer.receiver
+        };
+        self.tx_of(receiver)
+    }
+
+    /// Where a chunk from `conn_id` goes. Only the sender of an accepted transfer may send chunks.
+    fn chunk_target(
+        &self,
+        conn_id: u64,
+        transfer_id: &str,
+        index: u32,
+    ) -> Result<mpsc::Sender<Message>, String> {
+        let receiver = {
+            let transfer = self
+                .transfers
+                .get(transfer_id)
+                .ok_or_else(|| "Unknown transfer.".to_string())?;
+            if transfer.sender != conn_id {
+                return Err("Not the sender of this transfer.".to_string());
+            }
+            match transfer.chunks {
+                Some(chunks) if index < chunks => transfer.receiver,
+                Some(_) => return Err("Chunk index out of range.".to_string()),
+                None => return Err("Transfer not accepted yet.".to_string()),
+            }
+        };
+        self.tx_of(receiver)
+    }
+
+    /// The other side of a transfer `conn_id` is part of (in the given role).
+    fn peer_of(
+        &self,
+        conn_id: u64,
+        transfer_id: &str,
+        role: Role,
+    ) -> Result<mpsc::Sender<Message>, String> {
+        let peer = {
+            let transfer = self
+                .transfers
+                .get(transfer_id)
+                .ok_or_else(|| "Unknown transfer.".to_string())?;
+            if transfer.receiver == conn_id {
+                transfer.sender
+            } else if transfer.sender == conn_id && role == Role::Either {
+                transfer.receiver
+            } else {
+                return Err("Not part of this transfer.".to_string());
+            }
+        };
+        self.tx_of(peer)
+    }
+
+    fn remove(&self, transfer_id: &str) {
+        self.transfers.remove(transfer_id);
+    }
+
+    /// Forgets a connection and fails every transfer it was part of.
+    async fn disconnect(&self, conn_id: u64) {
+        self.conns.remove(&conn_id);
+        let affected: Vec<(String, u64)> = self
+            .transfers
+            .iter()
+            .filter_map(|t| {
+                if t.sender == conn_id {
+                    Some((t.key().clone(), t.receiver))
+                } else if t.receiver == conn_id {
+                    Some((t.key().clone(), t.sender))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (transfer_id, peer) in affected {
+            if let Some((_, transfer)) = self.transfers.remove(&transfer_id) {
+                debug!(
+                    "Transfer {} in session {} aborted: connection closed",
+                    transfer_id, transfer.session_id
+                );
+            }
+            if let Ok(tx) = self.tx_of(peer) {
+                send_json(
+                    &tx,
+                    "transfer-failed",
+                    Some(&transfer_id),
+                    json!({ "reason": "The other device disconnected." }),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(relay: &Relay, session: &str, user: &str) -> (u64, mpsc::Receiver<Message>) {
+        let id = relay.next_conn_id();
+        let (tx, rx) = mpsc::channel(OUTBOX_SIZE);
+        relay.register(
+            id,
+            ConnInfo {
+                session_id: session.to_string(),
+                user_id: user.to_string(),
+                tx,
+            },
+        );
+        (id, rx)
+    }
+
+    fn frame(transfer_id: &str, index: u32, payload_len: usize) -> Vec<u8> {
+        let mut data = Uuid::parse_str(transfer_id).unwrap().as_bytes().to_vec();
+        data.extend_from_slice(&index.to_be_bytes());
+        data.extend_from_slice(&[0u8; 12]);
+        data.extend(std::iter::repeat_n(7u8, payload_len + CHUNK_TAG_SIZE));
+        data
+    }
+
+    #[test]
+    fn parses_chunk_header() {
+        let id = Uuid::new_v4().to_string();
+        let (parsed, index) = parse_chunk_header(&frame(&id, 42, 10)).unwrap();
+        assert_eq!(parsed, id);
+        assert_eq!(index, 42);
+    }
+
+    #[test]
+    fn rejects_bad_chunk_sizes() {
+        let id = Uuid::new_v4().to_string();
+        assert!(parse_chunk_header(&[0u8; 10]).is_err());
+        assert!(parse_chunk_header(&frame(&id, 0, CHUNK_SIZE)).is_ok());
+        assert!(parse_chunk_header(&frame(&id, 0, CHUNK_SIZE + 1)).is_err());
+    }
+
+    #[test]
+    fn routes_chunks_only_from_sender_after_accept() {
+        let relay = Relay::default();
+        let (sender, _srx) = conn(&relay, "s1", "owner");
+        let (receiver, _rrx) = conn(&relay, "s1", "guest");
+        let (other, _orx) = conn(&relay, "s1", "someone");
+        let id = Uuid::new_v4().to_string();
+
+        relay.start(&id, "s1", "owner", receiver).unwrap();
+        assert!(relay.chunk_target(sender, &id, 0).is_err(), "not accepted yet");
+        assert!(relay.accept(receiver, &id, 2).is_err(), "only the sender accepts");
+        relay.accept(sender, &id, 2).unwrap();
+        assert!(relay.chunk_target(sender, &id, 1).is_ok());
+        assert!(relay.chunk_target(sender, &id, 2).is_err(), "index out of range");
+        assert!(relay.chunk_target(receiver, &id, 0).is_err());
+        assert!(relay.chunk_target(other, &id, 0).is_err());
+        assert!(relay.peer_of(other, &id, Role::Either).is_err());
+        assert!(relay.peer_of(sender, &id, Role::Receiver).is_err());
+        assert!(relay.peer_of(receiver, &id, Role::Receiver).is_ok());
+    }
+
+    #[test]
+    fn owner_must_be_online_in_the_same_session() {
+        let relay = Relay::default();
+        let (_owner_elsewhere, _a) = conn(&relay, "s2", "owner");
+        let (receiver, _b) = conn(&relay, "s1", "guest");
+        let id = Uuid::new_v4().to_string();
+        assert!(relay.start(&id, "s1", "owner", receiver).is_err());
+    }
+
+    #[test]
+    fn picks_newest_connection_of_owner() {
+        let relay = Relay::default();
+        let (_old, _a) = conn(&relay, "s1", "owner");
+        let (new, _b) = conn(&relay, "s1", "owner");
+        let (receiver, _c) = conn(&relay, "s1", "guest");
+        let id = Uuid::new_v4().to_string();
+        relay.start(&id, "s1", "owner", receiver).unwrap();
+        assert_eq!(relay.transfers.get(&id).unwrap().sender, new);
+    }
+
+    #[tokio::test]
+    async fn disconnect_fails_open_transfers() {
+        let relay = Relay::default();
+        let (sender, _srx) = conn(&relay, "s1", "owner");
+        let (receiver, mut rrx) = conn(&relay, "s1", "guest");
+        let id = Uuid::new_v4().to_string();
+        relay.start(&id, "s1", "owner", receiver).unwrap();
+
+        relay.disconnect(sender).await;
+        assert!(relay.transfers.is_empty());
+        match rrx.recv().await.unwrap() {
+            Message::Text(text) => {
+                let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                assert_eq!(value["command"], "transfer-failed");
+                assert_eq!(value["transfer_id"], id.as_str());
+            }
+            _ => panic!("expected a text message"),
+        }
+    }
 }
