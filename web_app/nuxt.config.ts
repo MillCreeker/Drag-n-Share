@@ -7,9 +7,10 @@ export default defineNuxtConfig({
     compatibilityDate: "2026-12-01",
     devtools: { enabled: false },
     modules: ["@nuxtjs/tailwindcss"],
+    css: ["~/assets/css/tailwind.css"],
     app: {
         head: {
-            htmlAttrs: { lang: "en" },
+            htmlAttrs: { lang: "en", style: "background-color:#1c1917;color-scheme:dark" },
             title: "Drag-n-Share – Send files between devices, no account, no upload",
             meta: [
                 { name: "charset", content: "utf-8" },
