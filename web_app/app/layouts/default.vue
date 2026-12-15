@@ -7,7 +7,5 @@
         <slot />
     </div>
 
-    <footer>
-
-    </footer>
+    <AppFooter />
 </template>

@@ -5,6 +5,7 @@
         <NuxtLink to="/"
             class="mt-4 p-2 rounded-lg text-white font-bold tracking-wide bg-gray-500 hover:bg-gray-700 active:bg-gray-900">
             Fly Back</NuxtLink>
+        <AppFooter />
     </div>
 </template>
 
