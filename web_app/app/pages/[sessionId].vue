@@ -81,6 +81,8 @@
 </template>
 
 <script setup>
+// Sessions are private and short-lived; keep them out of search results.
+useSeoMeta({ robots: 'noindex, nofollow' });
 import { onUnmounted } from 'vue';
 import { getFiles } from '~/utils/api';
 import { trnsRegister, trnsRequestFile, trnsHandleMessage, trnsOnProgress, trnsReset } from '~/utils/transmittor';

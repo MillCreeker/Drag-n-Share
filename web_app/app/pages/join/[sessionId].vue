@@ -21,6 +21,8 @@
 </template>
 
 <script setup>
+// Sessions are private and short-lived; keep them out of search results.
+useSeoMeta({ robots: 'noindex, nofollow' });
 
 import { onMounted, onUnmounted } from 'vue';
 import { useSessionJwt, apiError } from '~/utils/session';
